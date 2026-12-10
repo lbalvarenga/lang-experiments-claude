@@ -1,0 +1,1183 @@
+// Machine code. Each selected value becomes one instruction, or a few for the
+// operations AArch64 doesn't have.
+
+const TEXT_BASE = 0x400000
+const ZR = 31
+const SP = 31
+const LR = 30
+
+struct Fixup {
+  at int
+  block *Block
+  func *Func
+  next *Fixup
+}
+
+var code []u32
+var ncode int
+var block_fixups *Fixup
+var call_fixups *Fixup
+var regs_written int
+var spill_base int
+var slot_base int
+var frame_size int
+var frame_at *Block
+var saved_mask int
+var int_temp int
+var fp_temp int
+var pair_ok int    // the last instruction may be paired with the next access
+var far_branches bool
+
+fn put(w int) {
+  if ncode == code.len {
+    bigger := make(&ga, u32, code.len * 2 + (1 << 14))
+    mem_copy(bigger.ptr as *u8, code.ptr as *u8, ncode * 4)
+    code = bigger
+  }
+  code[ncode] = w as u32
+  ncode++
+}
+
+fn wrote(reg int) { regs_written |= 1 << reg }
+
+fn op3(op int, rd int, rn int, rm int) { put(op | rm << 16 | rn << 5 | rd) }
+
+fn sf(wide bool) int {
+  if wide { return 1 << 31 }
+  return 0
+}
+
+fn put_const(rd int, x int, wide bool) {
+  wrote(rd)
+  if !wide { x = x & 0xffffffff }
+  if x == 0 {
+    put(0x52800000 | rd)
+    return
+  }
+  chunks := 4
+  if !wide { chunks = 2 }
+  zeros := 0
+  ones := 0
+  for i := 0; i < chunks; i++ {
+    h := x >> (i * 16) & 0xffff
+    if h == 0 { zeros++ }
+    if h == 0xffff { ones++ }
+  }
+  if larger(zeros, ones) < chunks - 1 {
+    bits := 32
+    if wide { bits = 64 }
+    m := encode_mask(x, bits)
+    if m >= 0 {
+      put(0x32000000 | sf(wide) | m << 10 | ZR << 5 | rd)
+      return
+    }
+  }
+  skip := 0
+  first := 0x52800000
+  if ones > zeros {
+    skip = 0xffff
+    first = 0x12800000
+  }
+  done := false
+  for i := 0; i < chunks; i++ {
+    h := x >> (i * 16) & 0xffff
+    if h == skip && !(i == chunks - 1 && !done) { continue }
+    if done {
+      put(0x72800000 | sf(wide) | i << 21 | h << 5 | rd)
+    } else {
+      put(first | sf(wide) | i << 21 | (h ^ skip) << 5 | rd)
+    }
+    done = true
+  }
+}
+
+fn put_add_imm(rd int, rn int, x int) {
+  op := 0x91000000
+  if x < 0 {
+    op = 0xd1000000
+    x = -x
+  }
+  if x >> 24 != 0 { die("stack frame is too large") }
+  if x >> 12 != 0 {
+    put(op | 1 << 22 | x >> 12 << 10 | rn << 5 | rd)
+    rn = rd
+    x = x & 4095
+    if x == 0 { return }
+  }
+  put(op | x << 10 | rn << 5 | rd)
+}
+
+fn put_fconst(rd int, x int) {
+  wrote(rd + 32)
+  if x == 0 {
+    put(0x2f00e400 | rd)
+    return
+  }
+  e := (x >> 52) & 2047
+  // fmov covers +-(16..31)/16 * 2^(-3..4).
+  if x & ((1 << 48) - 1) == 0 && e >= 1020 && e <= 1027 {
+    // e - 1023 + 3 gives the three exponent bits with the top one inverted.
+    k := e - 1020
+    put(0x1e601000 | ((x >> 63 & 1) << 7 | (k ^ 4) << 4 | (x >> 48) & 15) << 13 | rd)
+    return
+  }
+  put_const(16, x, true)
+  op3(0x9e670000, rd, 16, 0)
+}
+
+// ---- Operands ----
+
+fn slot_offset(v *Value) int { return slot_base + v.off }
+
+fn frame_load(reg int, off int) {
+  wrote(reg)
+  pair_ok = 0
+  if reg >= 32 { put_frame(0xfd400000, reg - 32, off) } else { put_frame(0xf9400000, reg, off) }
+}
+
+fn frame_store(reg int, off int) {
+  pair_ok = 0
+  if reg >= 32 { put_frame(0xfd000000, reg - 32, off) } else { put_frame(0xf9000000, reg, off) }
+}
+
+fn put_frame_quad(op int, reg int, slot int) {
+  pair_ok = 0
+  off := spill_base + slot * 8
+  if off >= 65536 { die("too many spilled values") }
+  put(op | off >> 4 << 10 | SP << 5 | reg)
+}
+
+fn put_frame(op int, reg int, off int) {
+  if off >= 32768 { die("too many spilled values") }
+  put(op | off >> 3 << 10 | SP << 5 | reg)
+}
+
+fn rematerialize(reg int, c *Value) {
+  if c.op == O_FCONST { put_fconst(reg - 32, c.imm) } else { put_const(reg, c.imm, c.type == MX) }
+}
+
+// The register holding v, loading it into a temporary when it has none.
+fn use(v *Value) int {
+  if v.op == O_CONST && v.block == nil { return ZR }
+  w := web_of(v)
+  if w.reg >= 32 { return w.reg - 32 }
+  if w.reg >= 0 { return w.reg }
+  t := 0
+  if w.fp {
+    t = fp_temp
+    fp_temp++
+  } else {
+    t = int_temp
+    int_temp++
+  }
+  load_web(w, t)
+  if w.fp { return t - 32 }
+  return t
+}
+
+fn load_web(w *Web, reg int) {
+  if w.quad {
+    wrote(reg)
+    put_frame_quad(0x3dc00000, reg - 32, w.slot)
+  } else if w.remat != nil { rematerialize(reg, w.remat) } else { frame_load(reg, spill_base + w.slot * 8) }
+}
+
+fn def(v *Value) int {
+  w := web_of(v)
+  if w.reg < 0 {
+    if w.fp { return 29 }
+    return 16
+  }
+  wrote(w.reg)
+  if w.reg >= 32 { return w.reg - 32 }
+  return w.reg
+}
+
+fn finish(v *Value) {
+  w := web_of(v)
+  if w.reg >= 0 || w.remat != nil { return }
+  off := spill_base + w.slot * 8
+  if w.quad {
+    put_frame_quad(0x3d800000, 29, w.slot)
+  } else if w.fp {
+    frame_store(32 + 29, off)
+  } else {
+    frame_store(16, off)
+  }
+}
+
+// ---- Parallel moves ----
+
+const LOC_SLOT = 64
+
+struct Move {
+  dst int
+  src int        // register or LOC_SLOT + index, -1 for a constant
+  konst *Value   // a constant
+  quad bool
+  done bool
+}
+
+var moves [64]Move
+var nmoves int
+
+fn location(w *Web) int {
+  if w.reg >= 0 { return w.reg }
+  return LOC_SLOT + w.slot
+}
+
+fn add_move(dst int, v *Value) {
+  if nmoves == len(moves) { die("too many simultaneous moves") }
+  m := &moves[nmoves]
+  m.dst = dst
+  m.konst = nil
+  m.src = -1
+  m.done = false
+  m.quad = v.type == MQ
+  if v.block == nil {
+    m.konst = v
+  } else {
+    w := web_of(v)
+    if w.reg < 0 && w.remat != nil { m.konst = w.remat } else { m.src = location(w) }
+    if m.src == dst { return }
+  }
+  nmoves++
+}
+
+fn put_move(dst int, src int, quad bool) {
+  if quad {
+    if src >= LOC_SLOT {
+      r := 31
+      if dst < LOC_SLOT { r = dst - 32 }
+      put_frame_quad(0x3dc00000, r, src - LOC_SLOT)
+      src = r + 32
+    }
+    if dst >= LOC_SLOT {
+      put_frame_quad(0x3d800000, src - 32, dst - LOC_SLOT)
+    } else if dst != src {
+      op3(0x4ea01c00, dst - 32, src - 32, src - 32)
+    }
+    if dst < LOC_SLOT { wrote(dst) }
+    return
+  }
+  if dst >= LOC_SLOT {
+    if src >= LOC_SLOT {
+      frame_load(17, spill_base + (src - LOC_SLOT) * 8)
+      src = 17
+    }
+    frame_store(src, spill_base + (dst - LOC_SLOT) * 8)
+    return
+  }
+  if src >= LOC_SLOT {
+    frame_load(dst, spill_base + (src - LOC_SLOT) * 8)
+    return
+  }
+  wrote(dst)
+  if dst >= 32 { op3(0x1e604000, dst - 32, src - 32, 0) } else { op3(0xaa0003e0, dst, 0, src) }
+}
+
+fn resolve_moves() {
+  left := nmoves
+  for i := 0; i < nmoves; i++ {
+    if moves[i].konst != nil { left-- }
+  }
+  for left > 0 {
+    progress := false
+    for i := 0; i < nmoves; i++ {
+      m := &moves[i]
+      if m.done || m.konst != nil { continue }
+      blocked := false
+      for j := 0; j < nmoves; j++ {
+        if j != i && !moves[j].done && moves[j].konst == nil && moves[j].src == m.dst { blocked = true }
+      }
+      if blocked { continue }
+      put_move(m.dst, m.src, m.quad)
+      m.done = true
+      left--
+      progress = true
+    }
+    if progress || left == 0 { continue }
+    // Only cycles are left. Break one by saving the value about to be lost.
+    for i := 0; i < nmoves; i++ {
+      m := &moves[i]
+      if m.done || m.konst != nil { continue }
+      t := 16
+      if m.dst >= 32 && m.dst < LOC_SLOT { t = 32 + 30 }
+      if m.dst >= LOC_SLOT {
+        for j := 0; j < nmoves; j++ {
+          if moves[j].src == m.dst && !moves[j].done && moves[j].dst >= 32 && moves[j].dst < LOC_SLOT { t = 32 + 30 }
+        }
+      }
+      quad := false
+      for j := 0; j < nmoves; j++ {
+        if !moves[j].done && moves[j].src == m.dst && moves[j].quad { quad = true }
+      }
+      if quad { t = 32 + 30 }
+      put_move(t, m.dst, quad)
+      for j := 0; j < nmoves; j++ {
+        if !moves[j].done && moves[j].src == m.dst { moves[j].src = t }
+      }
+      break
+    }
+  }
+  for i := 0; i < nmoves; i++ {
+    m := &moves[i]
+    if m.konst == nil { continue }
+    k := m.konst
+    if m.dst >= LOC_SLOT {
+      if k.op == O_FCONST { put_const(17, k.imm, true) } else { put_const(17, k.imm, k.type == MX) }
+      frame_store(17, spill_base + (m.dst - LOC_SLOT) * 8)
+    } else {
+      rematerialize(m.dst, k)
+    }
+  }
+  nmoves = 0
+}
+
+// ---- Instructions ----
+
+fn shifted(v *Value) int {
+  if v.sh < SH_SXTW { return v.sh << 22 | v.amt << 10 }
+  return 0
+}
+
+fn emit_arith(v *Value, op int) {
+  // Shifted-register form, then extended-register, then immediate.
+  wide := sf(v.type == MX)
+  if v.args.len == 1 {
+    rn := use(v.args[0])
+    x := v.imm
+    if x >> 12 != 0 { x = x >> 12 | 1 << 12 }
+    put(op ^ 0x1a000000 | wide | x << 10 | rn << 5 | def(v))
+    return
+  }
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  if v.sh == SH_SXTW {
+    op3(op | wide | 0x20c000 | v.amt << 10, def(v), rn, rm)
+    return
+  }
+  op3(op | wide | shifted(v), def(v), rn, rm)
+}
+
+fn emit_logic(v *Value, reg_op int, imm_op int) {
+  wide := sf(v.type == MX)
+  rn := use(v.args[0])
+  if v.args.len == 1 {
+    put(imm_op | wide | encode_mask(v.imm, type_bits(v.type)) << 10 | rn << 5 | def(v))
+    return
+  }
+  rm := use(v.args[1])
+  op3(reg_op | wide | shifted(v), def(v), rn, rm)
+}
+
+// ubfm and sbfm cover the immediate shifts, extensions and bit-field reads.
+fn put_bitfield(signed bool, wide bool, rd int, rn int, immr int, imms int) {
+  op := 0x53000000
+  if signed { op = 0x13000000 }
+  if wide { op |= 1 << 31 | 1 << 22 }
+  put(op | immr << 16 | imms << 10 | rn << 5 | rd)
+}
+
+fn emit_shift(v *Value, reg_op int) {
+  wide := v.type == MX
+  bits := type_bits(v.type)
+  rn := use(v.args[0])
+  if v.args.len == 2 {
+    rm := use(v.args[1])
+    op3(reg_op | sf(wide), def(v), rn, rm)
+    return
+  }
+  rd := def(v)
+  switch v.op {
+  case O_SHL: put_bitfield(false, wide, rd, rn, (bits - v.imm) & (bits - 1), bits - 1 - v.imm)
+  case O_SHR: put_bitfield(false, wide, rd, rn, v.imm, bits - 1)
+  case O_SAR: put_bitfield(true, wide, rd, rn, v.imm, bits - 1)
+  case O_ROR:
+    op := 0x13800000
+    if wide { op = 0x93c00000 }
+    put(op | rn << 16 | v.imm << 10 | rn << 5 | rd)
+  }
+}
+
+fn emit_binary(v *Value, op int) {
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  op3(op, def(v), rn, rm)
+}
+
+fn emit_unary(v *Value, op int) {
+  rn := use(v.args[0])
+  op3(op, def(v), rn, 0)
+}
+
+fn emit_triple(v *Value, op int) {
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  ra := use(v.args[2])
+  op3(op | ra << 10, def(v), rn, rm)
+}
+
+fn emit_remainder(v *Value, div int) {
+  wide := sf(v.type == MX)
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  op3(div | wide, 18, rn, rm)
+  op3(0x1b008000 | wide | rn << 10, def(v), 18, rm)
+}
+
+fn set_flags(test int, wide bool, imm int, args []*Value) {
+  w := sf(wide)
+  rn := use(args[0])
+  if test == BR_FCMP {
+    if args.len == 1 {
+      put(0x1e602008 | rn << 5)
+    } else {
+      op3(0x1e602000, 0, rn, use(args[1]))
+    }
+    return
+  }
+  if test == BR_TST {
+    bits := 32
+    if wide { bits = 64 }
+    put(0x7200001f | w | encode_mask(imm, bits) << 10 | rn << 5)
+    return
+  }
+  if args.len == 2 {
+    op3(0x6b00001f | w, 0, rn, use(args[1]))
+    return
+  }
+  op := 0x7100001f
+  if imm < 0 {
+    op = 0x3100001f
+    imm = -imm
+  }
+  if imm >> 12 != 0 { imm = imm >> 12 | 1 << 12 }
+  put(op | w | imm << 10 | rn << 5)
+}
+
+fn emit_select(v *Value) {
+  set_flags(v.test, v.wide, v.imm, v.args[2:])
+  int_temp = 16
+  fp_temp = 32 + 29
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  if v.type == MD {
+    op3(0x1e600c00 | v.cond << 12, def(v), rn, rm)
+    return
+  }
+  op := 0x1a800000
+  if v.amt == 1 { op = 0x1a800400 }
+  op3(op | sf(v.type == MX) | v.cond << 12, def(v), rn, rm)
+}
+
+fn mem_op(v *Value) int {
+  // size:2 at bit 30, V at bit 26, opc at bit 22
+  if v.op == O_STORE {
+    switch v.mem {
+    case M_U8, M_S8: return 0x38000000
+    case M_U16, M_S16: return 0x78000000
+    case M_32: return 0xb8000000
+    case M_D: return 0xfc000000
+    case M_Q: return 0x3c800000
+    }
+    return 0xf8000000
+  }
+  switch v.mem {
+  case M_U8: return 0x38400000
+  case M_S8: return 0x38c00000
+  case M_U16: return 0x78400000
+  case M_S16: return 0x78c00000
+  case M_32: return 0xb8400000
+  case M_SW: return 0xb8800000
+  case M_D: return 0xfc400000
+  case M_Q: return 0x3cc00000
+  }
+  return 0xf8400000
+}
+
+// Joins two accesses to neighbouring words into ldp or stp.
+fn try_pair(w int) bool {
+  if pair_ok != ncode || ncode == 0 { return false }
+  prev := code[ncode - 1] as int
+  op := w & 0xffc00000
+  if prev & 0xffc00000 != op || (prev >> 5 & 31) != (w >> 5 & 31) { return false }
+  pair := 0
+  switch op {
+  case 0xf9400000: pair = 0xa9400000
+  case 0xf9000000: pair = 0xa9000000
+  case 0xfd400000: pair = 0x6d400000
+  case 0xfd000000: pair = 0x6d000000
+  case 0xb9400000: pair = 0x29400000
+  case 0xb9000000: pair = 0x29000000
+  case 0x3dc00000: pair = 0xad400000
+  case 0x3d800000: pair = 0xad000000
+  default: return false
+  }
+  a := prev & 31
+  b := w & 31
+  i := prev >> 10 & 4095
+  j := w >> 10 & 4095
+  is_load := op & 0x400000 != 0
+  is_float := op & 0x4000000 != 0
+  if is_load && (a == b || !is_float && a == (w >> 5 & 31)) { return false }
+  if j == i - 1 {
+    t := a
+    a = b
+    b = t
+    i = j
+  } else if j != i + 1 {
+    return false
+  }
+  if i > 63 { return false }
+  code[ncode - 1] = (pair | i << 15 | b << 10 | (w & 0x3e0) | a) as u32
+  pair_ok = 0
+  return true
+}
+
+fn emit_memory(v *Value) {
+  k := address_arg(v)
+  size := mem_size(v.mem)
+  op := mem_op(v)
+  base := v.args[k]
+  off := v.imm
+  rn := SP
+  rm := -1
+  if base.op == O_SLOT && is_frame_access(v, k) { off += slot_offset(base) } else { rn = use(base) }
+  if v.args.len == k + 2 { rm = use(v.args[k + 1]) }
+  rt := 0
+  if v.op == O_STORE { rt = use(v.args[0]) } else { rt = def(v) }
+  if rm >= 0 {
+    option := 3
+    if v.sh == SH_SXTW { option = 6 }
+    s := 0
+    if v.amt > 0 { s = 1 }
+    op3(op | 0x200800 | option << 13 | s << 12, rt, rn, rm)
+    return
+  }
+  if off >= 0 && off & (size - 1) == 0 && off / size < 4096 {
+    w := op | 1 << 24 | off / size << 10 | rn << 5 | rt
+    if try_pair(w) { return }
+    put(w)
+    pair_ok = ncode
+    return
+  }
+  if off >= -256 && off < 256 {
+    put(op | (off & 511) << 12 | rn << 5 | rt)
+    return
+  }
+  put_add_imm(18, rn, off)
+  put(op | 1 << 24 | 18 << 5 | rt)
+}
+
+fn emit_call(v *Value) {
+  ints := 0
+  floats := 0
+  if v.op == O_SYSCALL {
+    for i := 1; i < 7; i++ { add_move(i - 1, v.args[i]) }
+    add_move(8, v.args[0])
+    resolve_moves()
+    put(0xd4000001)
+    regs_written |= 0x13f
+  } else {
+    for i := 0; i < v.args.len; i++ {
+      if v.args[i].type == MD {
+        add_move(32 + floats, v.args[i])
+        floats++
+      } else {
+        add_move(ints, v.args[i])
+        ints++
+      }
+    }
+    resolve_moves()
+    fix := new(&ga, Fixup)
+    fix.at = ncode
+    fix.func = v.func
+    fix.next = call_fixups
+    call_fixups = fix
+    put(0x94000000)
+    wrote(LR)
+    regs_written |= callee_clobbers(v.func) & CALLER_SAVED
+  }
+  // Collect the results, which may want to swap places.
+  second := v.next
+  if v.type == MV { return }
+  from := 0
+  if v.type == MD { from = 32 }
+  add_result(v, from)
+  if second != nil && second.op == O_RES2 { add_result(second, 1) }
+  resolve_moves()
+}
+
+fn add_result(v *Value, from int) {
+  w := web_of(v)
+  dst := location(w)
+  if v.uses == 0 || dst == from { return }
+  m := &moves[nmoves]
+  nmoves++
+  m.dst = dst
+  m.src = from
+  m.konst = nil
+  m.quad = false
+  m.done = false
+}
+
+// ---- Vectors ----
+
+fn lane_size(v *Value) int {
+  if v.lane == L_F { return 3 }
+  return v.lane
+}
+
+fn emit_splat(v *Value) {
+  a := v.args[0]
+  if a.block == nil && a.imm == 0 {
+    put(0x6f00e400 | def(v))
+    return
+  }
+  if a.type == MD {
+    rn := use(a)
+    op3(0x4e080400, def(v), rn, 0)
+    return
+  }
+  rn := use(a)
+  put(0x4e000c00 | 1 << (16 + lane_size(v)) | rn << 5 | def(v))
+}
+
+fn emit_sum(v *Value) {
+  rn := use(v.args[0])
+  if v.lane == L_D {
+    op3(0x5ef1b800, 29, rn, 0)
+    op3(0x9e660000, def(v), 29, 0)
+  } else {
+    op3(0x4eb1b800, 29, rn, 0)
+    op3(0x1e260000, def(v), 29, 0)
+  }
+}
+
+// The destination doubles as the addend.
+fn emit_accumulate(v *Value, op int) {
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  ra := use(v.args[2])
+  rd := def(v)
+  t := rd
+  if rd != ra && (rd == rn || rd == rm) {
+    t = 31
+    for t == rn || t == rm { t-- }
+  }
+  if t != ra { op3(0x4ea01c00, t, ra, ra) }
+  op3(op, t, rn, rm)
+  if t != rd { op3(0x4ea01c00, rd, t, t) }
+}
+
+fn emit_vector_shift(v *Value) {
+  bits := 8 << v.lane
+  rn := use(v.args[0])
+  switch v.op {
+  case O_SHL: put(0x4f005400 | (bits + v.imm) << 16 | rn << 5 | def(v))
+  case O_SHR: put(0x6f000400 | (bits * 2 - v.imm) << 16 | rn << 5 | def(v))
+  case O_SAR: put(0x4f000400 | (bits * 2 - v.imm) << 16 | rn << 5 | def(v))
+  }
+}
+
+fn emit_vector(v *Value) {
+  size := lane_size(v) << 22
+  switch v.op {
+  case O_VDUP: emit_splat(v)
+  case O_ADD: emit_binary(v, 0x4e208400 | size)
+  case O_SUB: emit_binary(v, 0x6e208400 | size)
+  case O_MUL: emit_binary(v, 0x4e209c00 | size)
+  case O_AND: emit_binary(v, 0x4e201c00)
+  case O_OR: emit_binary(v, 0x4ea01c00)
+  case O_XOR: emit_binary(v, 0x6e201c00)
+  case O_NEG: emit_unary(v, 0x6e20b800 | size)
+  case O_SHL, O_SHR, O_SAR: emit_vector_shift(v)
+  case O_FADD: emit_binary(v, 0x4e60d400)
+  case O_FSUB: emit_binary(v, 0x4ee0d400)
+  case O_FMUL: emit_binary(v, 0x6e60dc00)
+  case O_FDIV: emit_binary(v, 0x6e60fc00)
+  case O_FNEG: emit_unary(v, 0x6ee0f800)
+  case O_FABS: emit_unary(v, 0x4ee0f800)
+  case O_FSQRT: emit_unary(v, 0x6ee1f800)
+  case O_FMADD: emit_accumulate(v, 0x4e60cc00)
+  case O_FMSUB: emit_accumulate(v, 0x4ee0cc00)
+  case O_MADD: emit_accumulate(v, 0x4e209400 | size)
+  default: die("cannot encode this vector operation")
+  }
+  finish(v)
+}
+
+fn emit_value(v *Value) {
+  int_temp = 16
+  fp_temp = 32 + 29
+  if v.type == MQ && v.op != O_PHI && v.op != O_LOAD && v.op != O_MOVE {
+    emit_vector(v)
+    return
+  }
+  wide := sf(v.type == MX)
+  from := sf(v.wide)
+  switch v.op {
+  case O_PHI, O_PARAM, O_RES2: return
+  case O_MOVE:
+    add_move(location(web_of(v)), v.args[0])
+    resolve_moves()
+    return
+  case O_STORE:
+    emit_memory(v)
+    return
+  case O_CALL, O_SYSCALL:
+    emit_call(v)
+    return
+  case O_CONST, O_FCONST:
+    w := web_of(v)
+    if w.reg >= 0 { rematerialize(w.reg, v) } else if w.remat == nil {
+      put_const(16, v.imm, v.op == O_FCONST || v.type == MX)
+      frame_store(16, spill_base + w.slot * 8)
+    }
+    return
+  case O_SLOT:
+    if v.uses == 0 { return }
+    put_add_imm(def(v), SP, slot_offset(v))
+  case O_ADD: emit_arith(v, 0x0b000000)
+  case O_SUB: emit_arith(v, 0x4b000000)
+  case O_AND: emit_logic(v, 0x0a000000, 0x12000000)
+  case O_OR: emit_logic(v, 0x2a000000, 0x32000000)
+  case O_XOR: emit_logic(v, 0x4a000000, 0x52000000)
+  case O_BIC: emit_logic(v, 0x0a200000, 0)
+  case O_ORN: emit_logic(v, 0x2a200000, 0)
+  case O_NOT:
+    rm := use(v.args[0])
+    op3(0x2a2003e0 | wide, def(v), 0, rm)
+  case O_NEG:
+    rm := use(v.args[0])
+    op3(0x4b0003e0 | wide | shifted(v), def(v), 0, rm)
+  case O_MUL: emit_binary(v, 0x1b007c00 | wide)
+  case O_SDIV: emit_binary(v, 0x1ac00c00 | wide)
+  case O_UDIV: emit_binary(v, 0x1ac00800 | wide)
+  case O_SREM: emit_remainder(v, 0x1ac00c00)
+  case O_UREM: emit_remainder(v, 0x1ac00800)
+  case O_MULHU: emit_binary(v, 0x9bc07c00)
+  case O_MULHS: emit_binary(v, 0x9b407c00)
+  case O_SHL: emit_shift(v, 0x1ac02000)
+  case O_SHR: emit_shift(v, 0x1ac02400)
+  case O_SAR: emit_shift(v, 0x1ac02800)
+  case O_ROR: emit_shift(v, 0x1ac02c00)
+  case O_MADD: emit_triple(v, 0x1b000000 | wide)
+  case O_MSUB: emit_triple(v, 0x1b008000 | wide)
+  case O_UBFX:
+    rn := use(v.args[0])
+    put_bitfield(false, v.type == MX, def(v), rn, v.imm, v.imm + v.amt - 1)
+  case O_CLZ: emit_unary(v, 0xdac01000)
+  case O_RBIT: emit_unary(v, 0xdac00000)
+  case O_SEXT:
+    rn := use(v.args[0])
+    put_bitfield(true, v.type == MX, def(v), rn, 0, v.imm - 1)
+  case O_ZEXT32, O_TRUNC:
+    rm := use(v.args[0])
+    op3(0x2a0003e0, def(v), 0, rm)
+  case O_ICMP, O_FCMP:
+    test := v.test
+    if v.op == O_FCMP { test = BR_FCMP }
+    set_flags(test, v.wide, v.imm, v.args)
+    put(0x1a9f07e0 | (v.cond ^ 1) << 12 | def(v))
+  case O_CSEL: emit_select(v)
+  case O_FADD: emit_binary(v, 0x1e602800)
+  case O_FSUB: emit_binary(v, 0x1e603800)
+  case O_FMUL: emit_binary(v, 0x1e600800)
+  case O_FDIV: emit_binary(v, 0x1e601800)
+  case O_FNEG: emit_unary(v, 0x1e614000)
+  case O_FABS: emit_unary(v, 0x1e60c000)
+  case O_FSQRT: emit_unary(v, 0x1e61c000)
+  case O_FMADD: emit_triple(v, 0x1f400000)
+  case O_FMSUB: emit_triple(v, 0x1f408000)
+  case O_FNMSUB: emit_triple(v, 0x1f608000)
+  case O_ITOF: emit_unary(v, 0x1e620000 | from)
+  case O_UTOF: emit_unary(v, 0x1e630000 | from)
+  case O_FTOI: emit_unary(v, 0x1e780000 | from)
+  case O_FTOU: emit_unary(v, 0x1e790000 | from)
+  case O_FBITS: emit_unary(v, 0x9e660000)
+  case O_BITSF: emit_unary(v, 0x9e670000)
+  case O_VSUM: emit_sum(v)
+  case O_LOAD: emit_memory(v)
+  default: die("cannot encode this operation")
+  }
+  finish(v)
+}
+
+// ---- Control flow ----
+
+fn emit_moves(b *Block) {
+  if b.kind != B_JUMP { return }
+  s := b.succs.at[0]
+  k := pred_index(s, b)
+  for v := s.first; v != nil && v.op == O_PHI; v = v.next {
+    if v.web != nil { add_move(location(web_of(v)), v.args[k]) }
+  }
+  resolve_moves()
+}
+
+fn has_moves(b *Block) bool {
+  s := b.succs.at[0]
+  k := pred_index(s, b)
+  for v := s.first; v != nil && v.op == O_PHI; v = v.next {
+    a := v.args[k]
+    if a.block == nil || web_of(a) != web_of(v) && location(web_of(a)) != location(web_of(v)) { return true }
+    if web_of(a).remat != nil && web_of(a).reg < 0 { return true }
+  }
+  return false
+}
+
+fn is_empty(b *Block) bool {
+  if b == frame_at { return false }
+  for v := b.first; v != nil; v = v.next {
+    if v.op != O_PHI && v.op != O_PARAM && !(v.op == O_SLOT && v.uses == 0) { return false }
+  }
+  return true
+}
+
+// Where a branch to b ends up once blocks with nothing in them are skipped.
+fn destination(b *Block) *Block {
+  for n := 0; n < 8 && b.kind == B_JUMP && is_empty(b) && !has_moves(b); n++ { b = b.succs.at[0] }
+  return b
+}
+
+fn next_block(f *Func, i int) *Block {
+  for i++; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if !(b.kind == B_JUMP && destination(b) != b) { return b }
+  }
+  return nil
+}
+
+fn put_branch(op int, to *Block) {
+  fix := new(&pass_arena, Fixup)
+  fix.at = ncode
+  fix.block = to
+  fix.next = block_fixups
+  block_fixups = fix
+  put(op)
+}
+
+fn emit_prologue() {
+  if frame_size == 0 { return }
+  put_add_imm(SP, SP, -frame_size)
+  put_saved(0xf9000000, 0xa9000000)
+}
+
+// Whether v needs the frame: for its own storage, for a saved register, or
+// because it's a call.
+fn needs_frame(v *Value) bool {
+  if v.op == O_CALL || v.op == O_SLOT && v.uses > 0 { return true }
+  w := web_of(v)
+  if w == nil { return false }
+  return w.slot >= 0 || w.reg >= 0 && saved_mask >> w.reg & 1 != 0
+}
+
+// The frame can be set up later than the entry when a block dominates all that
+// needs it, runs once, and nothing after it is also reachable around it.
+fn frame_block(f *Func) *Block {
+  s := nil as *Block
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; v = v.next {
+      if !needs_frame(v) { continue }
+      if s == nil { s = b }
+      for !dominates(s, b) { s = s.idom }
+      break
+    }
+  }
+  for s != nil && s != f.entry && !closed_region(f, s) { s = s.idom }
+  if s == nil { return f.entry }
+  return s
+}
+
+fn closed_region(f *Func, s *Block) bool {
+  if s.depth > 0 { return false }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if !dominates(s, b) { continue }
+    for j := 0; j < b.succs.n; j++ {
+      if !dominates(s, b.succs.at[j]) || b.succs.at[j] == s { return false }
+    }
+  }
+  return true
+}
+
+fn emit_epilogue(b *Block) {
+  if frame_size > 0 && dominates(frame_at, b) {
+    restore_saved()
+    put_add_imm(SP, SP, frame_size)
+  }
+  put(0xd65f03c0)
+}
+
+fn saved_list(list []int) int {
+  n := 0
+  for r := 0; r < 64; r++ {
+    if saved_mask >> r & 1 != 0 {
+      list[n] = r
+      n++
+    }
+  }
+  return n
+}
+
+fn put_saved(single int, double int) {
+  var list [64]int
+  n := saved_list(list[0:64])
+  for i := 0; i < n; {
+    r := list[i]
+    fp := 0
+    if r >= 32 { fp = 0x4000000 }
+    if i + 1 < n && (r >= 32) == (list[i + 1] >= 32) {
+      op := double
+      if r >= 32 { op = op ^ 0xc4000000 }
+      put(op | i << 15 | (list[i + 1] & 31) << 10 | SP << 5 | r & 31)
+      i += 2
+    } else {
+      put(single | fp | i << 10 | SP << 5 | r & 31)
+      i++
+    }
+  }
+}
+
+fn restore_saved() { put_saved(0xf9400000, 0xa9400000) }
+
+// Flags that make a condition hold.
+fn flags_for(cond int) int {
+  switch cond {
+  case C_EQ, C_LE: return 4
+  case C_HS, C_HI: return 2
+  case C_MI, C_LT: return 8
+  }
+  return 0
+}
+
+// Afterwards cond2 holds exactly when the joined condition does.
+fn emit_joined(b *Block) {
+  set_flags(b.fused, b.wide, b.imm, b.ctl[0:b.n1])
+  int_temp = 16
+  rest := b.ctl[b.n1:]
+  // The second comparison only runs when the first hasn't settled it.
+  when := b.cond
+  otherwise := flags_for(b.cond2 ^ 1)
+  if b.joined == O_OR {
+    when = b.cond ^ 1
+    otherwise = flags_for(b.cond2)
+  }
+  op := 0x7a400000 | sf(b.wide2) | when << 12 | otherwise
+  rn := use(rest[0]) << 5
+  if rest.len == 2 {
+    put(op | use(rest[1]) << 16 | rn)
+  } else if b.imm2 < 0 {
+    put((op ^ 0x40000000) | 0x800 | -b.imm2 << 16 | rn)
+  } else {
+    put(op | 0x800 | b.imm2 << 16 | rn)
+  }
+}
+
+fn emit_branch(b *Block, next *Block, copies int) {
+  yes := destination(b.succs.at[0])
+  no := destination(b.succs.at[1])
+  cond := b.cond
+  if yes == next {
+    t := yes
+    yes = no
+    no = t
+    cond = cond ^ 1
+  }
+  int_temp = 16
+  fp_temp = 32 + 29
+  if b.fused == BR_ZERO || b.fused == BR_BIT {
+    negate := cond & 1
+    if b.fused == BR_BIT && !far_branches {
+      put_branch(0x36000000 | negate << 24 | (b.imm >> 5) << 31 | (b.imm & 31) << 19 | use(b.ctl[0]), yes)
+    } else if b.fused == BR_BIT {
+      wide := b.imm > 31
+      bits := 32
+      if wide { bits = 64 }
+      put(0x7200001f | sf(wide) | encode_mask(1 << b.imm, bits) << 10 | use(b.ctl[0]) << 5)
+      put_branch(0x54000000 | cond, yes)
+    } else {
+      put_branch(0x34000000 | sf(b.wide) | negate << 24 | use(b.ctl[0]), yes)
+    }
+  } else if b.joined != 0 {
+    emit_joined(b)
+    c := b.cond2
+    if yes != destination(b.succs.at[0]) { c = c ^ 1 }
+    put_branch(0x54000000 | c, yes)
+  } else {
+    set_flags(b.fused, b.wide, b.imm, b.ctl)
+    put_branch(0x54000000 | cond, yes)
+  }
+  go_to(no, next, copies)
+}
+
+const COPY_MAX = 8
+const COPY_DEPTH = 2
+
+fn copy_cost(b *Block) int {
+  n := 1
+  for v := b.first; v != nil; v = v.next {
+    if v.op == O_CALL || v.op == O_SYSCALL { return COPY_MAX + 1 }
+    if v.op != O_PHI && v.op != O_PARAM { n++ }
+  }
+  return n + b.succs.n
+}
+
+// Ends a block that continues at `to`. Rather than jumping to a small block,
+// repeats it in place: that saves the jump, and each copy of its branch gets
+// its own history in the predictor.
+fn go_to(to *Block, next *Block, copies int) {
+  if to == next { return }
+  if copies < COPY_DEPTH && to.depth > 0 && to != frame_at && to.kind != B_SWITCH && copy_cost(to) <= COPY_MAX {
+    pair_ok = 0
+    for v := to.first; v != nil; v = v.next { emit_value(v) }
+    pair_ok = 0
+    emit_terminator(to, next, copies + 1)
+    return
+  }
+  put_branch(0x14000000, to)
+}
+
+fn emit_switch(b *Block, next *Block) {
+  int_temp = 16
+  wide := sf(b.ctl[0].type == MX)
+  x := use(b.ctl[0])
+  if b.imm != 0 {
+    if fits_arith(b.imm) && b.imm < 4096 {
+      put(0x51000000 | wide | b.imm << 10 | x << 5 | 17)
+    } else {
+      put_const(18, b.imm, b.ctl[0].type == MX)
+      op3(0x4b000000 | wide, 17, x, 18)
+    }
+    x = 17
+  }
+  last := b.table.len - 1
+  if last > 4095 { die("switch table is too large") }
+  put(0x7100001f | wide | last << 10 | x << 5)
+  otherwise := destination(b.succs.at[0])
+  put_branch(0x54000000 | C_HI, otherwise)
+  // The table holds offsets from itself and sits right after the jump.
+  put(0x10000000 | 4 << 5 | 18)
+  op3(0xb8a07800, 16, 18, x)
+  op3(0x8b000000, 16, 18, 16)
+  put(0xd61f0000 | 16 << 5)
+  for i := 0; i < b.table.len; i++ {
+    put_branch(i << 2 | 2, destination(b.succs.at[b.table[i]]))
+  }
+}
+
+fn emit_terminator(b *Block, next *Block, copies int) {
+  switch b.kind {
+  case B_JUMP:
+    emit_moves(b)
+    go_to(destination(b.succs.at[0]), next, copies)
+  case B_BRANCH: emit_branch(b, next, copies)
+  case B_SWITCH: emit_switch(b, next)
+  case B_TRAP: put(0xd4200000)
+  case B_RET:
+    for j := 0; j < b.ctl.len; j++ {
+      r := j
+      if b.ctl[j].type == MD { r = 32 }
+      add_move(r, b.ctl[j])
+      wrote(r)
+    }
+    resolve_moves()
+    emit_epilogue(b)
+  }
+}
+
+fn patch_blocks() {
+  for fix := block_fixups; fix != nil; fix = fix.next {
+    w := code[fix.at] as int
+    d := fix.block.code - fix.at
+    if w & 3 == 2 && w < 1 << 16 {
+      // A switch table entry, tagged with its index.
+      code[fix.at] = ((d + (w >> 2)) * 4) as u32
+      continue
+    }
+    if w >> 26 == 5 {
+      w |= d & 0x3ffffff
+    } else if w & 0x7e000000 == 0x36000000 {
+      if d >= 8192 || d < -8192 { die("test branch is out of range") }
+      w |= (d & 0x3fff) << 5
+    } else {
+      w |= (d & 0x7ffff) << 5
+    }
+    code[fix.at] = w as u32
+  }
+  block_fixups = nil
+}
+
+fn has_calls(f *Func) bool {
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next {
+      if v.op == O_CALL { return true }
+    }
+  }
+  return false
+}
+
+fn emit_func(f *Func, used_saved int) {
+  F = f
+  saved_mask = used_saved
+  if has_calls(f) { saved_mask |= 1 << LR }
+  var list [64]int
+  spill_base = (saved_list(list[0:64]) * 8 + 15) & ~15
+  slot_base = spill_base + frame_slots * 8
+  size := slot_base
+  count := 0
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next {
+      count++
+      if v.op == O_SLOT {
+        size = (size + 7) & ~7
+        v.off = size - slot_base
+        size += v.imm
+      }
+    }
+    count += 2
+  }
+  frame_size = (size + 15) & ~15
+  far_branches = count > 2500
+  regs_written = 0
+  pair_ok = 0
+
+  for ncode & 3 != 0 { put(0xd503201f) }
+  f.code = ncode
+  frame_at = frame_block(f)
+  if frame_at == f.entry { emit_prologue() }
+  nmoves = 0
+  for v := f.entry.first; v != nil; v = v.next {
+    if v.op != O_PARAM || v.uses == 0 { continue }
+    from := param_reg(f, v)
+    if v.type == MD { from += 32 }
+    add_result(v, from)
+  }
+  resolve_moves()
+
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if b.kind == B_JUMP && i > 0 && destination(b) != b { continue }
+    if b.loop != nil && b.loop.header == b && b.loop.inner {
+      for ncode & 3 != 0 { put(0xd503201f) }
+    }
+    b.code = ncode
+    pair_ok = 0
+    if b == frame_at && b != f.entry { emit_prologue() }
+    for v := b.first; v != nil; v = v.next { emit_value(v) }
+    pair_ok = 0
+    emit_terminator(b, next_block(f, i), 0)
+  }
+  patch_blocks()
+  f.code_end = ncode
+  f.clobbers = regs_written & CALLER_SAVED | 0x70000
+}
+
+fn patch_calls() {
+  for fix := call_fixups; fix != nil; fix = fix.next {
+    code[fix.at] = (0x94000000 | (fix.func.code - fix.at) & 0x3ffffff) as u32
+  }
+}

@@ -1,0 +1,126 @@
+var pass_arena Arena
+var opt_dump str
+var opt_no_fuse bool
+
+fn wants_dump(f *Func) bool { return opt_dump.len > 0 && str_eq(opt_dump, f.name.s) }
+
+fn simplify_func(f *Func) {
+  gvn(f)
+  remove_dead(f)
+  cleanup_cfg(f)
+}
+
+// Callees first. A function reached again while it's still in progress is
+// part of a cycle and can't be inlined.
+fn optimize(f *Func) {
+  if f.state == 1 { f.recursive = true }
+  if f.state != 0 { return }
+  f.state = 1
+  compute_order(f)
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next {
+      if v.op == O_CALL { optimize(v.func) }
+    }
+  }
+  F = f
+  gvn_late = false
+  cut_after_no_return(f)
+  promote(f)
+  simplify_func(f)
+  if inline_calls(f) {
+    cut_after_no_return(f)
+    promote(f)
+    simplify_func(f)
+  }
+  optimize_memory(f)
+  promote(f)
+  simplify_func(f)
+  if inline_recursion(f) {
+    promote(f)
+    simplify_func(f)
+    optimize_memory(f)
+    simplify_func(f)
+  }
+  f.no_return = !returns(f)
+  f.size = func_size(f)
+  f.state = 2
+  if wants_dump(f) { dump_func(f, "optimized") }
+}
+
+fn generate(f *Func) {
+  if f.state != 2 { return }
+  f.state = 4
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next {
+      if v.op == O_CALL { generate(v.func) }
+    }
+  }
+  F = f
+  gvn_late = true
+  thread_jumps(f)
+  optimize_memory(f)
+  simplify_func(f)
+  sink_stores(f)
+  convert_ifs(f)
+  join_branches(f)
+  simplify_func(f)
+  hoist_invariants(f)
+  optimize_memory(f)
+  simplify_func(f)
+  hoist_invariants(f)
+  simplify_func(f)
+  make_preheaders(f)
+  mark_escaping_slots(f)
+  if vectorize(f) {
+    simplify_func(f)
+    hoist_invariants(f)
+    simplify_func(f)
+    make_preheaders(f)
+  }
+  select_func(f)
+  if wants_dump(f) { dump_func(f, "selected") }
+  emit_func(f, allocate_registers(f))
+  f.state = 3
+  arena_reset(&pass_arena)
+}
+
+fn usage() {
+  die("usage: lgec [-check] [-no-fuse] [-dump function] -o output file.lge...")
+}
+
+fn main(args []str) int {
+  output := ""
+  init_lexer()
+  init_types()
+  files := 0
+  for i := 1; i < args.len; i++ {
+    a := args[i]
+    if str_eq(a, "-check") {
+      opt_check = true
+    } else if str_eq(a, "-no-fuse") {
+      opt_no_fuse = true
+    } else if str_eq(a, "-o") || str_eq(a, "-dump") {
+      i++
+      if i == args.len { usage() }
+      if str_eq(a, "-o") { output = args[i] } else { opt_dump = args[i] }
+    } else {
+      lex_file(a)
+      files++
+    }
+  }
+  if files == 0 || output.len == 0 { usage() }
+  push_token(T_EOF, args[args.len - 1], 0)
+
+  declare_program(parse_program())
+  for f := funcs; f != nil; f = f.next { lower_func(f) }
+
+  start := runtime("rt_start")
+  put(0x910003e0)
+  put(0x94000000)
+  optimize(start)
+  generate(start)
+  code[1] = (0x94000000 | start.code - 1) as u32
+  patch_calls()
+  write_program(output)
+  return 0
+}

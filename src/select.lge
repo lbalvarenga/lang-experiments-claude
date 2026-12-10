@@ -1,0 +1,670 @@
+// Instruction selection. Walks each block bottom-up so that an instruction can
+// absorb its operands before they're selected themselves. What remains maps
+// one to one onto machine instructions.
+
+fn fits_arith(x int) bool { return x >= 0 && (x < 4096 || x & 4095 == 0 && x < 1 << 24) }
+
+// Encodes x as N:immr:imms for the logical instructions, or returns -1.
+fn encode_mask(x int, bits int) int {
+  if bits == 32 { x = x & 0xffffffff | x << 32 }
+  if x == 0 || x == -1 { return -1 }
+  size := 64
+  for size > 2 {
+    half := size / 2
+    if (x ^ x >> half) & low_mask(half) != 0 { break }
+    size = half
+  }
+  m := low_mask(size)
+  e := x & m
+  // Rotate the run of ones down to bit zero.
+  r := 0
+  for r < size {
+    y := e
+    if r > 0 { y = (e >> r & low_mask(size - r) | e << (size - r)) & m }
+    if y & (y + 1) == 0 {
+      ones := 64 - clz(y as u64)
+      n := 0
+      if size == 64 { n = 1 }
+      s := (~(size * 2 - 1) & 63) | (ones - 1)
+      return n << 12 | ((size - r) & (size - 1)) << 6 | s
+    }
+    r++
+  }
+  return -1
+}
+
+// Replaces operand i, keeping use counts right.
+fn set_arg(v *Value, i int, x *Value) {
+  x = resolve(x)
+  x.uses++
+  v.args[i].uses--
+  v.args[i] = x
+}
+
+fn drop_arg(v *Value, i int) {
+  v.args[i].uses--
+  for j := i; j < v.args.len - 1; j++ { v.args[j] = v.args[j + 1] }
+  v.args = v.args[0:v.args.len - 1]
+}
+
+fn set_args(v *Value, n int, a *Value, b *Value, c *Value, d *Value) {
+  var list [4]*Value
+  list[0] = a
+  list[1] = b
+  list[2] = c
+  list[3] = d
+  args := make(&ga, *Value, n)
+  for i := 0; i < n; i++ {
+    args[i] = resolve(list[i])
+    args[i].uses++
+  }
+  for i := 0; i < v.args.len; i++ { v.args[i].uses-- }
+  v.args = args
+}
+
+// Whether v can absorb the instruction computing a without redoing work that
+// was hoisted out of a loop.
+fn absorbs(v *Value, a *Value) bool { return a.uses == 1 && a.block != nil && a.block.depth == v.block.depth }
+
+// A 32-bit instruction reads only the low half, so a truncation is free.
+fn skip_trunc(v *Value) {
+  for i := 0; i < v.args.len; i++ {
+    for v.args[i].op == O_TRUNC { set_arg(v, i, v.args[i].args[0]) }
+  }
+}
+
+fn shift_kind(op int) int {
+  switch op {
+  case O_SHL: return SH_LSL
+  case O_SHR: return SH_LSR
+  case O_SAR: return SH_ASR
+  case O_ROR: return SH_ROR
+  }
+  return -1
+}
+
+fn swap_args(v *Value) {
+  t := v.args[0]
+  v.args[0] = v.args[1]
+  v.args[1] = t
+}
+
+// Folds a constant shift of the last operand into v.
+fn fold_shift(v *Value, rotates bool) bool {
+  i := v.args.len - 1
+  a := v.args[i]
+  k := shift_kind(a.op)
+  if k < 0 || k == SH_ROR && !rotates || a.args.len != 2 || !is_const(a.args[1]) || a.type != v.type { return false }
+  if !absorbs(v, a) && !(k == SH_LSL && a.args[1].imm <= 4 && a.block.depth == v.block.depth) { return false }
+  v.sh = k
+  v.amt = a.args[1].imm
+  set_arg(v, i, a.args[0])
+  return true
+}
+
+fn fold_shift_either(v *Value, rotates bool) {
+  if fold_shift(v, rotates) { return }
+  swap_args(v)
+  if !fold_shift(v, rotates) { swap_args(v) }
+}
+
+fn fold_extend(v *Value) bool {
+  i := v.args.len - 1
+  a := v.args[i]
+  if v.type != MX || !absorbs(v, a) { return false }
+  if a.op == O_SEXT && a.imm == 32 && a.args[0].type == MW {
+    v.sh = SH_SXTW
+    v.amt = 0
+    set_arg(v, i, a.args[0])
+    return true
+  }
+  return false
+}
+
+// x * y + z and its relatives.
+fn fold_multiply(v *Value, i int, mul int, into int) bool {
+  m := v.args[i]
+  if m.op != mul || m.args.len != 2 || !absorbs(v, m) || mul == O_FMUL && opt_no_fuse { return false }
+  v.op = into
+  set_args(v, 3, m.args[0], m.args[1], v.args[1 - i], nil)
+  if v.type == MW { skip_trunc(v) }
+  return true
+}
+
+fn is_not(v *Value) bool { return v.op == O_XOR && v.args.len == 2 && is_const_of(v.args[1], -1) }
+
+fn immediate(v *Value, x int) {
+  v.imm = x
+  drop_arg(v, v.args.len - 1)
+}
+
+fn select_add(v *Value) {
+  b := v.args[1]
+  if is_const(b) {
+    if fits_arith(b.imm) {
+      immediate(v, b.imm)
+    } else if fits_arith(-b.imm) {
+      v.op = O_SUB
+      immediate(v, -b.imm)
+    }
+    return
+  }
+  // x + (a < b) is a conditional increment.
+  for i := 0; i < 2; i++ {
+    c := v.args[i]
+    if (c.op == O_ICMP || c.op == O_FCMP) && absorbs(v, c) && c.type == v.type {
+      x := v.args[1 - i]
+      v.op = O_CSEL
+      v.amt = 1
+      use_condition(v, x, x, c)
+      v.cond ^= 1
+      return
+    }
+  }
+  if fold_multiply(v, 1, O_MUL, O_MADD) || fold_multiply(v, 0, O_MUL, O_MADD) { return }
+  if fold_extend(v) { return }
+  swap_args(v)
+  if fold_extend(v) { return }
+  swap_args(v)
+  fold_shift_either(v, false)
+}
+
+fn select_sub(v *Value) {
+  if fold_multiply(v, 1, O_MUL, O_MSUB) { return }
+  if !fold_extend(v) { fold_shift(v, false) }
+}
+
+fn select_logic(v *Value) {
+  bits := type_bits(v.type)
+  b := v.args[1]
+  if is_const(b) {
+    if v.op == O_XOR && b.imm == -1 {
+      v.op = O_NOT
+      drop_arg(v, 1)
+      return
+    }
+    a := v.args[0]
+    if v.op == O_AND && b.imm & (b.imm + 1) == 0 && a.op == O_SHR && a.args.len == 2 && is_const(a.args[1]) &&
+       absorbs(v, a) && a.type == v.type {
+      v.op = O_UBFX
+      v.imm = a.args[1].imm
+      v.amt = smaller(log2(b.imm + 1), bits - v.imm)
+      set_args(v, 1, a.args[0], nil, nil, nil)
+      return
+    }
+    if encode_mask(b.imm, bits) >= 0 { immediate(v, b.imm) }
+    return
+  }
+  if v.op != O_XOR {
+    if is_not(v.args[0]) { swap_args(v) }
+    if is_not(v.args[1]) && v.args[1].uses == 1 {
+      if v.op == O_AND { v.op = O_BIC } else { v.op = O_ORN }
+      set_arg(v, 1, v.args[1].args[0])
+      fold_shift(v, true)
+      return
+    }
+  }
+  fold_shift_either(v, true)
+}
+
+// Fills in the operands after the two being selected between.
+fn use_condition(v *Value, x *Value, y *Value, c *Value) {
+  v.cond = C_NE
+  v.wide = false
+  v.imm = 0
+  v.test = BR_CMP
+  if c.op == O_FCMP || c.op == O_ICMP && c.args.len == 2 {
+    v.cond = c.cond
+    v.wide = c.wide
+    b := c.args[1]
+    if c.op == O_FCMP {
+      v.test = BR_FCMP
+      if b.op == O_FCONST && b.imm == 0 {
+        set_args(v, 3, x, y, c.args[0], nil)
+        return
+      }
+    } else if is_const(b) && fits_compare(b.imm) {
+      v.imm = b.imm
+      set_args(v, 3, x, y, c.args[0], nil)
+      fold_test(v, 2)
+      return
+    }
+    set_args(v, 4, x, y, c.args[0], b)
+    return
+  }
+  set_args(v, 3, x, y, c, nil)
+}
+
+fn fits_compare(x int) bool { return fits_arith(x) || fits_arith(-x) }
+
+// (a & mask) == 0 sets the flags directly.
+fn fold_test(v *Value, i int) {
+  a := v.args[i]
+  if v.imm != 0 || v.cond != C_EQ && v.cond != C_NE || a.op != O_AND || a.args.len != 2 || a.uses != 1 { return }
+  if !is_const(a.args[1]) || encode_mask(a.args[1].imm, type_bits(a.type)) < 0 { return }
+  v.test = BR_TST
+  v.wide = a.type == MX
+  v.imm = a.args[1].imm
+  set_arg(v, i, a.args[0])
+}
+
+fn select_select(v *Value) {
+  c := v.args[0]
+  x := v.args[1]
+  y := v.args[2]
+  v.op = O_CSEL
+  // cond ? x : y + 1 is one instruction, and so is its mirror image.
+  flip := false
+  if v.type != MD && y.op != O_ADD && x.op == O_ADD && x.uses == 1 {
+    t := x
+    x = y
+    y = t
+    flip = true
+  }
+  if v.type != MD && y.op == O_ADD && y.args.len == 2 && y.uses == 1 && is_const_of(y.args[1], 1) {
+    use_condition(v, x, y.args[0], c)
+    v.amt = 1
+  } else {
+    use_condition(v, x, y, c)
+  }
+  if flip { v.cond ^= 1 }
+}
+
+fn index_matches(a *Value, size int) bool {
+  return a.op == O_SHL && a.args.len == 2 && is_const_of(a.args[1], log2(size)) && size > 1
+}
+
+// Sets the index register of a memory access from x, folding its scaling.
+fn set_index(v *Value, k int, base *Value, x *Value, size int) {
+  v.sh = SH_LSL
+  v.amt = 0
+  if index_matches(x, size) {
+    v.amt = log2(size)
+    x = x.args[0]
+  }
+  if x.op == O_SEXT && x.imm == 32 && x.args[0].type == MW {
+    v.sh = SH_SXTW
+    x = x.args[0]
+  }
+  if k == 0 { set_args(v, 2, base, x, nil, nil) } else { set_args(v, 3, v.args[0], base, x, nil) }
+}
+
+fn fits_offset(x int, size int) bool {
+  return x >= 0 && x & (size - 1) == 0 && x / size < 4096 || x >= -256 && x < 256
+}
+
+// x + c, when the block has already computed it.
+fn find_sum(v *Value, x *Value, c int) *Value {
+  n := 0
+  for w := v.prev; w != nil && n < 40; w = w.prev {
+    if w.op == O_ADD && w.type == MX && w.args.len == 2 && w.args[0] == x && is_const_of(w.args[1], c) { return w }
+    n++
+  }
+  return nil
+}
+
+// After i1 = i + 1, loads a[i1] as [a, i1] and not as [a + i, size], so that i
+// doesn't have to outlive i1.
+fn reuse_index(v *Value, k int, size int) bool {
+  base := v.args[k]
+  if v.imm == 0 || v.imm & (size - 1) != 0 || base.op != O_ADD || base.args.len != 2 { return false }
+  for i := 0; i < 2; i++ {
+    x := base.args[i]
+    index := x
+    if size > 1 {
+      if !index_matches(x, size) { continue }
+      index = x.args[0]
+    }
+    if index.op != O_PHI { continue }
+    sum := find_sum(v, index, v.imm / size)
+    if sum == nil { continue }
+    v.imm = 0
+    set_index(v, k, base.args[1 - i], sum, size)
+    v.amt = log2(size)
+    return true
+  }
+  return false
+}
+
+fn select_address(v *Value) {
+  k := address_arg(v)
+  size := mem_size(v.mem)
+  base := v.args[k]
+  if is_const(base) {
+    addr := base.imm + v.imm
+    low := addr & 4095
+    if low & (size - 1) != 0 { low = 0 }
+    v.imm = low
+    c := const_value(MX, addr - low)
+    c.uses = 0
+    set_arg(v, k, c)
+    return
+  }
+  if base.op == O_SLOT || reuse_index(v, k, size) { return }
+  if !fits_offset(v.imm, size) {
+    c := const_value(MX, v.imm)
+    v.imm = 0
+    set_index(v, k, c, base, size)
+    return
+  }
+  if v.imm != 0 || base.op != O_ADD || base.args.len != 2 || base.block.depth != v.block.depth { return }
+  x := base.args[0]
+  y := base.args[1]
+  if is_const(y) { return }
+  if index_matches(x, size) && !index_matches(y, size) {
+    t := x
+    x = y
+    y = t
+  }
+  if x.op == O_SLOT && y.op == O_SLOT { return }
+  set_index(v, k, x, y, size)
+}
+
+fn select_store(v *Value) {
+  x := v.args[0]
+  if x.op == O_FCONST && x.imm == 0 {
+    v.mem = M_64
+    set_arg(v, 0, const_value(MX, 0))
+  } else if mem_size(v.mem) < 8 {
+    mask := low_mask(mem_size(v.mem) * 8)
+    for {
+      x = v.args[0]
+      if x.op == O_TRUNC || x.op == O_AND && x.args.len == 2 && is_const(x.args[1]) && x.args[1].imm & mask == mask ||
+         x.op == O_SEXT && x.imm >= mem_size(v.mem) * 8 {
+        set_arg(v, 0, x.args[0])
+      } else {
+        break
+      }
+    }
+  }
+  select_address(v)
+}
+
+fn select_float(v *Value) {
+  if v.op == O_FADD {
+    if !fold_multiply(v, 1, O_FMUL, O_FMADD) { fold_multiply(v, 0, O_FMUL, O_FMADD) }
+  } else if v.op == O_FSUB {
+    if !fold_multiply(v, 1, O_FMUL, O_FMSUB) { fold_multiply(v, 0, O_FMUL, O_FNMSUB) }
+  }
+}
+
+// Vectors have no immediates or modifiers, only fused multiplies.
+fn select_vector(v *Value) {
+  if v.op == O_VDUP {
+    if v.args[0].op == O_FCONST && v.args[0].imm == 0 { set_arg(v, 0, const_value(MX, 0)) }
+  } else if v.op == O_FSUB {
+    fold_multiply(v, 1, O_FMUL, O_FMSUB)
+  } else if v.op == O_FADD {
+    if !fold_multiply(v, 1, O_FMUL, O_FMADD) { fold_multiply(v, 0, O_FMUL, O_FMADD) }
+  } else if v.op == O_ADD && v.lane <= L_S {
+    if !fold_multiply(v, 1, O_MUL, O_MADD) { fold_multiply(v, 0, O_MUL, O_MADD) }
+  }
+}
+
+fn select_value(v *Value) {
+  if v.type == MQ && v.op != O_LOAD {
+    select_vector(v)
+    return
+  }
+  switch v.op {
+  case O_ADD, O_SUB, O_MUL, O_SDIV, O_UDIV, O_SREM, O_UREM, O_AND, O_OR, O_XOR, O_SHL, O_SHR, O_SAR, O_ROR, O_NEG:
+    if v.type == MW { skip_trunc(v) }
+  case O_ICMP, O_ITOF, O_UTOF: if !v.wide { skip_trunc(v) }
+  case O_SEXT: skip_trunc(v)
+  }
+  switch v.op {
+  case O_ADD: select_add(v)
+  case O_SUB: select_sub(v)
+  case O_NEG: fold_shift(v, false)
+  case O_AND, O_OR, O_XOR: select_logic(v)
+  case O_SHL, O_SHR, O_SAR, O_ROR: if is_const(v.args[1]) { immediate(v, v.args[1].imm) }
+  case O_ICMP:
+    if is_const(v.args[1]) && fits_compare(v.args[1].imm) {
+      immediate(v, v.args[1].imm)
+      v.test = BR_CMP
+      fold_test(v, 0)
+    }
+  case O_SELECT: select_select(v)
+  case O_SEXT:
+    a := v.args[0]
+    if v.imm == 32 && a.op == O_LOAD && a.mem == M_32 && a.uses == 1 && a.block == v.block {
+      a.mem = M_SW
+      a.type = MX
+      forward(v, a)
+    }
+  case O_ZEXT32: forward(v, v.args[0])
+  case O_FADD, O_FSUB: select_float(v)
+  case O_LOAD: select_address(v)
+  case O_STORE: select_store(v)
+  }
+}
+
+// Lets v's users read a directly. An MW register already is its own
+// zero extension.
+fn forward(v *Value, a *Value) {
+  a.uses += v.uses - 1
+  v.uses = 0
+  replace(v, a)
+}
+
+fn set_ctl(b *Block, n int, x *Value, y *Value) {
+  old := b.ctl
+  b.ctl = make(&ga, *Value, n)
+  b.ctl[0] = resolve(x)
+  b.ctl[0].uses++
+  if n == 2 {
+    b.ctl[1] = resolve(y)
+    b.ctl[1].uses++
+  }
+  for i := 0; i < old.len; i++ { old[i].uses-- }
+}
+
+fn plain_compare(c *Value) bool { return c.op == O_ICMP && c.args.len == 2 && c.uses == 1 }
+fn fits_ccmp(y *Value) bool { return !is_const(y) || y.imm > -32 && y.imm < 32 }
+
+// (a < b) | (c < d), or the same with &, as cmp and ccmp.
+fn select_joined(b *Block) bool {
+  c := b.ctl[0]
+  b.joined = 0
+  if c.op != O_OR && c.op != O_AND || c.uses != 1 || c.args.len != 2 { return false }
+  x := c.args[0]
+  y := c.args[1]
+  if !plain_compare(x) || !plain_compare(y) { return false }
+  if !fits_ccmp(y.args[1]) {
+    x = c.args[1]
+    y = c.args[0]
+    if !fits_ccmp(y.args[1]) { return false }
+  }
+  b.joined = c.op
+  b.fused = BR_CMP
+  b.cond = x.cond
+  b.wide = x.wide
+  b.imm = 0
+  b.cond2 = y.cond
+  b.wide2 = y.wide
+  b.imm2 = 0
+  var list [4]*Value
+  n := 1
+  list[0] = x.args[0]
+  if is_const(x.args[1]) && fits_compare(x.args[1].imm) {
+    b.imm = x.args[1].imm
+    a := x.args[0]
+    if b.imm == 0 && (b.cond == C_EQ || b.cond == C_NE) && a.op == O_AND && a.uses == 1 && a.args.len == 2 &&
+       is_const(a.args[1]) && encode_mask(a.args[1].imm, type_bits(a.type)) >= 0 {
+      b.fused = BR_TST
+      b.imm = a.args[1].imm
+      list[0] = a.args[0]
+    }
+  } else {
+    list[1] = x.args[1]
+    n = 2
+  }
+  b.n1 = n
+  list[n] = y.args[0]
+  n++
+  if is_const(y.args[1]) {
+    b.imm2 = y.args[1].imm
+  } else {
+    list[n] = y.args[1]
+    n++
+  }
+  b.ctl = make(&ga, *Value, n)
+  for i := 0; i < n; i++ {
+    b.ctl[i] = list[i]
+    list[i].uses++
+  }
+  c.uses--
+  return true
+}
+
+fn select_branch(b *Block) {
+  if b.kind != B_BRANCH { return }
+  b.joined = 0
+  if select_joined(b) { return }
+  c := b.ctl[0]
+  b.cond = C_NE
+  b.imm = 0
+  b.fused = BR_ZERO
+  b.wide = false
+  if c.op == O_FCMP {
+    b.fused = BR_FCMP
+    b.cond = c.cond
+    operands := 2
+    if c.args[1].op == O_FCONST && c.args[1].imm == 0 { operands = 1 }
+    set_ctl(b, operands, c.args[0], c.args[1])
+    return
+  }
+  if c.op != O_ICMP { return }
+  b.cond = c.cond
+  b.wide = c.wide
+  x := c.args[0]
+  y := c.args[1]
+  if !is_const(y) || !fits_compare(y.imm) {
+    b.fused = BR_CMP
+    set_ctl(b, 2, x, y)
+  } else {
+    b.imm = y.imm
+    set_ctl(b, 1, x, nil)
+    if y.imm != 0 {
+      b.fused = BR_CMP
+    } else if c.cond == C_LT || c.cond == C_GE {
+      b.fused = BR_BIT
+      b.imm = 31
+      if c.wide { b.imm = 63 }
+      b.cond = C_NE
+      if c.cond == C_GE { b.cond = C_EQ }
+    } else if c.cond != C_EQ && c.cond != C_NE {
+      b.fused = BR_CMP
+    } else if x.op == O_AND && x.args.len == 2 && is_const(x.args[1]) {
+      m := x.args[1].imm
+      bits := type_bits(x.type)
+      if x.type == MW { m = m & 0xffffffff }
+      if is_pow2(m) {
+        b.fused = BR_BIT
+        b.imm = log2(m)
+        set_ctl(b, 1, x.args[0], nil)
+      } else if encode_mask(m, bits) >= 0 && x.uses == 2 && c.uses == 0 {
+        b.fused = BR_TST
+        b.imm = m
+        b.wide = x.type == MX
+        set_ctl(b, 1, x.args[0], nil)
+      }
+    }
+  }
+  if !b.wide {
+    for i := 0; i < b.ctl.len; i++ {
+      for b.ctl[i].op == O_TRUNC { set_ctl_arg(b, i, b.ctl[i].args[0]) }
+    }
+  }
+}
+
+fn set_ctl_arg(b *Block, i int, x *Value) {
+  x.uses++
+  b.ctl[i].uses--
+  b.ctl[i] = x
+}
+
+fn release(v *Value) {
+  for i := 0; i < v.args.len; i++ { v.args[i].uses-- }
+}
+
+fn select_func(f *Func) {
+  F = f
+  count_uses(f)
+  for i := f.blocks.n - 1; i >= 0; i-- {
+    b := f.blocks.at[i]
+    select_branch(b)
+    for v := b.last; v != nil; {
+      before := v.prev
+      for j := 0; j < v.args.len; j++ { v.args[j] = resolve(v.args[j]) }
+      if v.uses == 0 && (is_pure(v) || v.op == O_LOAD) {
+        release(v)
+        unlink(v)
+      } else {
+        if v.op != O_PHI { select_value(v) }
+        if v.op == O_COPY { unlink(v) }
+      }
+      v = before
+    }
+  }
+  remove_dead(f)
+  count_uses(f)
+  place_constants(f)
+}
+
+// ---- Constants ----
+
+// Whether operand i of v has to be in a register. Zero can come from xzr, and
+// moves into phis, calls and returns take constants directly.
+fn needs_register(v *Value, i int) bool {
+  a := v.args[i]
+  if a.op == O_FCONST { return v.op != O_PHI && v.op != O_CALL }
+  if a.op != O_CONST || v.op == O_PHI || v.op == O_CALL || v.op == O_SYSCALL { return false }
+  if a.imm != 0 { return true }
+  return (v.op == O_LOAD || v.op == O_STORE) && i == address_arg(v)
+}
+
+// The end of the block that's outside every loop around b.
+fn constant_home(b *Block) *Block {
+  if b.loop == nil { return b }
+  l := b.loop
+  for l.parent != nil { l = l.parent }
+  created := false
+  return preheader(l, &created)
+}
+
+// A negative constant has different upper halves as MW and as MX.
+fn same_const(a *Value, b *Value) bool {
+  return a.op == b.op && a.imm == b.imm && (a.type == b.type || a.op == O_CONST && a.imm >= 0)
+}
+
+fn place_constant(c *Value, user *Value, b *Block) *Value {
+  home := constant_home(b)
+  for v := home.consts; v != nil; v = v.link {
+    if same_const(v, c) { return v }
+  }
+  p := const_value(c.type, c.imm)
+  if c.op == O_FCONST { p = fconst_value(c.imm) }
+  if home == b && user != nil { insert_before(user, p) } else { append(home, p) }
+  p.link = home.consts
+  home.consts = p
+  return p
+}
+
+fn place_constants(f *Func) {
+  for i := 0; i < f.blocks.n; i++ { f.blocks.at[i].consts = nil }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; v = v.next {
+      if v.op == O_CONST || v.op == O_FCONST { continue }
+      for j := 0; j < v.args.len; j++ {
+        if needs_register(v, j) { v.args[j] = place_constant(v.args[j], v, b) }
+      }
+    }
+    if b.kind == B_RET || b.kind == B_JUMP { continue }
+    for j := 0; j < b.ctl.len; j++ {
+      c := b.ctl[j]
+      if c.op == O_FCONST || c.op == O_CONST && c.imm != 0 { b.ctl[j] = place_constant(c, nil, b) }
+    }
+  }
+}

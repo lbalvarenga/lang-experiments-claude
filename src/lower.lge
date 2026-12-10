@@ -1,0 +1,1271 @@
+// Type checking and lowering to IR, in one walk over the syntax tree. Every
+// local becomes a stack slot; promote.lge turns them into SSA values.
+
+const DATA_BASE = 0x10000000
+const BSS_BASE = 0x20000000
+
+enum {
+  BI_LEN = 1, BI_SQRT, BI_FABS, BI_BITS, BI_FROM_BITS, BI_CLZ, BI_CTZ, BI_MULHI, BI_TRAP, BI_SYSCALL
+}
+
+var B *Block
+var break_to *Block
+var continue_to *Block
+var scope *Sym
+var funcs *Func
+var last_func *Func
+var data []u8
+var ndata int
+var bss_end int
+var opt_check bool
+var access_root *Sym
+
+// ---- Declarations ----
+
+fn declare(kind int, name *Name, node *Node) *Sym {
+  if name.sym != nil { fatal(node.tok, "already declared", name.s) }
+  s := new(&ga, Sym)
+  s.kind = kind
+  s.name = name
+  s.node = node
+  name.sym = s
+  return s
+}
+
+fn declare_local(name *Name, node *Node, t *Type) *Sym {
+  s := new(&ga, Sym)
+  s.kind = S_LOCAL
+  s.name = name
+  s.node = node
+  s.type = t
+  s.shadowed = name.sym
+  name.sym = s
+  s.next = scope
+  scope = s
+  if t.kind == TY_VOID { fatal(node.tok, "variable has no value", name.s) }
+  layout(t)
+  s.v = slot(t.size)
+  return s
+}
+
+fn slot(size int) *Value {
+  v := new_value(O_SLOT, MX, 0)
+  v.imm = size
+  return prepend(F.entry, v)
+}
+
+fn leave_scope(outer *Sym) {
+  for scope != outer {
+    scope.name.sym = scope.shadowed
+    scope = scope.next
+  }
+}
+
+fn add_data(s str) int {
+  for ndata + s.len + 1 > data.len {
+    bigger := make(&ga, u8, data.len * 2 + 4096)
+    mem_copy(bigger.ptr, data.ptr, ndata)
+    data = bigger
+  }
+  at := ndata
+  for i := 0; i < s.len; i++ { data[at + i] = s[i] }
+  ndata += s.len + 1
+  return DATA_BASE + at
+}
+
+fn eval_const(n *Node) {
+  B = nil
+  rvalue(n)
+  if n.v == nil || n.v.op != O_CONST && n.v.op != O_FCONST || n.type.kind == TY_SLICE {
+    fatal(n.tok, "not a constant expression", "")
+  }
+}
+
+fn eval_const_int(n *Node) int {
+  saved := B
+  eval_const(n)
+  B = saved
+  if !is_int(n.type) { fatal(n.tok, "not an integer constant", "") }
+  return n.v.imm
+}
+
+fn declare_program(program *Node) {
+  // Constant expressions need somewhere to number their values.
+  F = new(&ga, Func)
+  bss_end = BSS_BASE
+  for n := program; n != nil; n = n.next {
+    switch n.kind {
+    case N_CONST: declare(S_CONST, n.name, n)
+    case N_STRUCT:
+      t := new_type(TY_STRUCT, 0)
+      t.name = n.name
+      t.node = n
+      declare(S_TYPE, n.name, n).type = t
+    case N_VAR: declare(S_GLOBAL, n.name, n)
+    case N_FUNC: declare(S_FUNC, n.name, n)
+    case N_ENUM:
+      base := nil as *Sym
+      index := 0
+      for item := n.list; item != nil; item = item.next {
+        s := declare(S_CONST, item.name, item)
+        if item.a != nil {
+          base = s
+          index = 0
+        }
+        item.b = nil
+        s.next = base
+        item.ival = index
+        index++
+      }
+    }
+  }
+  for n := program; n != nil; n = n.next {
+    switch n.kind {
+    case N_STRUCT: layout(n.name.sym.type)
+    case N_CONST: resolve_const(n.name.sym)
+    case N_ENUM: for i := n.list; i != nil; i = i.next { resolve_const(i.name.sym) }
+    case N_VAR: declare_global(n)
+    case N_FUNC: declare_func(n)
+    }
+  }
+  // Small variables go first, so that they can share a base register.
+  place_globals(program, 0, 64)
+  place_globals(program, 65, 4096)
+  place_globals(program, 4097, 1 << 62)
+}
+
+fn place_globals(program *Node, smallest int, largest int) {
+  for n := program; n != nil; n = n.next {
+    if n.kind != N_VAR || n.b != nil { continue }
+    s := n.name.sym
+    if s.type.size < smallest || s.type.size > largest { continue }
+    bss_end = (bss_end + 7) & ~7
+    if s.type.size > 64 { bss_end = (bss_end + 15) & ~15 }
+    s.v = const_value(MX, bss_end)
+    bss_end += s.type.size
+  }
+}
+
+fn resolve_const(s *Sym) {
+  if s.v != nil { return }
+  n := s.node
+  if s.busy { fatal(n.tok, "constant depends on itself", s.name.s) }
+  s.busy = true
+  if n.a != nil {
+    saved := B
+    eval_const(n.a)
+    B = saved
+    s.v = n.a.v
+    s.type = n.a.type
+  } else {
+    // An enum item without a value counts up from the last one that had one.
+    start := 0
+    if s.next != nil {
+      resolve_const(s.next)
+      start = s.next.v.imm
+    }
+    s.v = const_value(MX, start + n.ival)
+    s.type = ty_cint
+  }
+  s.busy = false
+}
+
+fn declare_global(n *Node) {
+  s := n.name.sym
+  s.type = eval_type(n.a)
+  layout(s.type)
+  if n.b == nil { return }
+  eval_const(n.b)
+  coerce(n.b, s.type)
+  if is_aggregate(s.type) || s.type.kind == TY_SLICE {
+    fatal(n.tok, "only scalars can be initialized here", n.name.s)
+  }
+  ndata = (ndata + 7) & ~7
+  var bytes [8]u8
+  for i := 0; i < 8; i++ { bytes[i] = (n.b.v.imm >> (i * 8)) as u8 }
+  s.v = const_value(MX, add_data(bytes[0:s.type.size]))
+}
+
+fn type_words(t *Type) int {
+  if t.kind == TY_SLICE { return 2 }
+  return 1
+}
+
+fn declare_func(n *Node) {
+  f := new(&ga, Func)
+  f.name = n.name
+  f.node = n
+  f.ret = ty_void
+  if n.a != nil { f.ret = eval_type(n.a) }
+  if is_aggregate(f.ret) { fatal(n.tok, "cannot return an aggregate by value", n.name.s) }
+  count := 0
+  for p := n.list; p != nil; p = p.next { count++ }
+  f.params = make(&ga, *Type, count)
+  i := 0
+  for p := n.list; p != nil; p = p.next {
+    t := eval_type(p.a)
+    if is_aggregate(t) { fatal(p.tok, "pass aggregates by pointer", p.name.s) }
+    f.params[i] = t
+    f.words += type_words(t)
+    i++
+  }
+  floats := 0
+  for k := 0; k < count; k++ {
+    if f.params[k].kind == TY_F64 { floats++ }
+  }
+  if f.words > 16 || floats > 8 { fatal(n.tok, "too many parameters", n.name.s) }
+  // These clear and copy memory of any type, so they must stay opaque to alias
+  // analysis.
+  f.no_inline = str_eq(n.name.s, "mem_zero") || str_eq(n.name.s, "mem_copy")
+  n.name.sym.func = f
+  if funcs == nil { funcs = f } else { last_func.next = f }
+  last_func = f
+}
+
+fn lower_func(f *Func) {
+  F = f
+  f.entry = new_block()
+  B = f.entry
+  outer := scope
+  word := 0
+  i := 0
+  // Parameters are read before any slot is addressed, slots come first.
+  for p := f.node.list; p != nil; p = p.next {
+    t := f.params[i]
+    s := declare_local(p.name, p, t)
+    a := append(f.entry, new_value(O_PARAM, machine_type(t), 0))
+    a.imm = word
+    b := nil as *Value
+    if t.kind == TY_SLICE {
+      b = append(f.entry, new_value(O_PARAM, MX, 0))
+      b.imm = word + 1
+    }
+    store_value(t, s.v, 0, a, b)
+    word += type_words(t)
+    i++
+  }
+  lower_block(f.node.b)
+  leave_scope(outer)
+  end := B
+  B.kind = B_RET
+  compute_order(f)
+  if f.ret.kind == TY_VOID { return }
+  for k := 0; k < f.blocks.n; k++ {
+    if f.blocks.at[k] == end { fatal(f.node.tok, "control reaches the end without a return value", f.name.s) }
+  }
+}
+
+// ---- Building values ----
+
+fn emit(v *Value) *Value { return append(B, v) }
+
+fn binary(op int, type int, a *Value, b *Value) *Value {
+  if is_const(a) && is_const(b) { return const_value(type, fold(op, type, a.imm, b.imm)) }
+  if is_const_of(b, 0) && (op == O_ADD || op == O_OR || op == O_SHL) { return a }
+  return emit(value2(op, type, a, b))
+}
+
+fn compare(cond int, a *Value, b *Value) *Value {
+  if is_const(a) && is_const(b) {
+    r := 0
+    if eval_cond(cond, a.imm, b.imm) { r = 1 }
+    return const_value(MW, r)
+  }
+  op := O_ICMP
+  if a.type == MD { op = O_FCMP }
+  v := value2(op, MW, a, b)
+  v.cond = cond
+  v.wide = a.type == MX
+  return emit(v)
+}
+
+fn load_value(t *Type, base *Value, off int) *Value {
+  v := value1(O_LOAD, machine_type(t), base)
+  v.imm = off
+  v.mem = mem_kind(t)
+  v.alias = alias_class(t)
+  v.root = access_root
+  return emit(v)
+}
+
+fn store_scalar(t *Type, base *Value, off int, x *Value) {
+  v := value2(O_STORE, MV, x, base)
+  v.imm = off
+  v.mem = mem_kind(t)
+  v.alias = alias_class(t)
+  v.root = access_root
+  emit(v)
+}
+
+fn store_value(t *Type, base *Value, off int, x *Value, x2 *Value) {
+  if t.kind == TY_SLICE {
+    store_scalar(pointer_to(t.elem), base, off, x)
+    store_scalar(ty_int, base, off + 8, x2)
+    return
+  }
+  store_scalar(t, base, off, x)
+}
+
+fn count_leaves(t *Type) int {
+  switch t.kind {
+  case TY_SLICE: return 2
+  case TY_ARRAY: return t.len * count_leaves(t.elem)
+  case TY_STRUCT:
+    n := 0
+    for f := t.fields; f != nil; f = f.next { n += count_leaves(f.type) }
+    return n
+  }
+  return 1
+}
+
+fn zero_leaves(t *Type, base *Value, off int) {
+  switch t.kind {
+  case TY_ARRAY: for i := 0; i < t.len; i++ { zero_leaves(t.elem, base, off + i * t.elem.size) }
+  case TY_STRUCT: for f := t.fields; f != nil; f = f.next { zero_leaves(f.type, base, off + f.off) }
+  case TY_SLICE: store_value(t, base, off, const_value(MX, 0), const_value(MX, 0))
+  case TY_F64: store_value(t, base, off, fconst_value(0), nil)
+  default: store_value(t, base, off, const_value(machine_type(t), 0), nil)
+  }
+}
+
+fn copy_leaves(t *Type, dst *Value, doff int, src *Value, soff int) {
+  switch t.kind {
+  case TY_ARRAY:
+    for i := 0; i < t.len; i++ {
+      copy_leaves(t.elem, dst, doff + i * t.elem.size, src, soff + i * t.elem.size)
+    }
+  case TY_STRUCT:
+    for f := t.fields; f != nil; f = f.next {
+      copy_leaves(f.type, dst, doff + f.off, src, soff + f.off)
+    }
+  case TY_SLICE:
+    store_scalar(pointer_to(t.elem), dst, doff, load_value(pointer_to(t.elem), src, soff))
+    store_scalar(ty_int, dst, doff + 8, load_value(ty_int, src, soff + 8))
+  default: store_scalar(t, dst, doff, load_value(t, src, soff))
+  }
+}
+
+fn runtime(name str) *Func {
+  s := intern(name).sym
+  if s == nil || s.kind != S_FUNC {
+    die("the standard library (lib/std.lge) is missing from the command line")
+  }
+  return s.func
+}
+
+fn call_runtime(name str, type int, args []*Value) *Value {
+  v := new_value(O_CALL, type, args.len)
+  for i := 0; i < args.len; i++ { v.args[i] = args[i] }
+  v.func = runtime(name)
+  v.func.callers++
+  return emit(v)
+}
+
+const MAX_LEAVES = 16
+
+fn zero_memory(t *Type, base *Value, off int) {
+  if count_leaves(t) <= MAX_LEAVES {
+    zero_leaves(t, base, off)
+    return
+  }
+  var args [2]*Value
+  args[0] = binary(O_ADD, MX, base, const_value(MX, off))
+  args[1] = const_value(MX, t.size)
+  call_runtime("mem_zero", MV, args[0:2])
+}
+
+fn copy_memory(t *Type, dst *Value, doff int, src *Value, soff int) {
+  if count_leaves(t) <= MAX_LEAVES {
+    copy_leaves(t, dst, doff, src, soff)
+    return
+  }
+  var args [3]*Value
+  args[0] = binary(O_ADD, MX, dst, const_value(MX, doff))
+  args[1] = binary(O_ADD, MX, src, const_value(MX, soff))
+  args[2] = const_value(MX, t.size)
+  call_runtime("mem_copy", MV, args[0:3])
+}
+
+// ---- Conversions ----
+
+fn mismatch(tok *Token, from *Type, to *Type) {
+  put_str(&stderr, "expected ")
+  put_type(&stderr, to)
+  put_str(&stderr, ", got ")
+  put_type(&stderr, from)
+  put_byte(&stderr, '\n')
+  fatal(tok, "type mismatch", "")
+}
+
+// Wraps a value to the range of an integer type narrower than 32 bits.
+fn narrow(v *Value, t *Type) *Value {
+  if t.kind != TY_INT || t.size >= 4 { return v }
+  bits := t.size * 8
+  if is_const(v) {
+    x := v.imm & ((1 << bits) - 1)
+    if t.signed && x >> (bits - 1) != 0 { x -= 1 << bits }
+    return const_value(MW, x)
+  }
+  if !t.signed { return binary(O_AND, MW, v, const_value(MW, (1 << bits) - 1)) }
+  r := value1(O_SEXT, MW, v)
+  r.imm = bits
+  return emit(r)
+}
+
+fn coerce(n *Node, to *Type) {
+  from := n.type
+  if same_type(from, to) { return }
+  if from.kind == TY_CINT && to.kind == TY_INT {
+    if to.size < 8 {
+      low := 0
+      high := (1 << (to.size * 8)) - 1
+      if to.signed {
+        high = high >> 1
+        low = -high - 1
+      }
+      if n.v.imm < low || n.v.imm > high {
+        put_type(&stderr, to)
+        fatal(n.tok, " cannot hold this constant", "")
+      }
+    }
+    n.v = const_value(machine_type(to), n.v.imm)
+  } else if from.kind == TY_CINT && (to.kind == TY_F64 || to.kind == TY_CFLOAT) {
+    n.v = fconst_value(int_to_float_bits(n.v.imm))
+  } else if !(from.kind == TY_CFLOAT && to.kind == TY_F64 || from.kind == TY_NIL && to.kind == TY_PTR) {
+    mismatch(n.tok, from, to)
+  }
+  n.type = to
+}
+
+fn default_type(n *Node) {
+  if n.type.kind == TY_CINT { coerce(n, ty_int) }
+  if n.type.kind == TY_CFLOAT { coerce(n, ty_f64) }
+  if n.type.kind == TY_NIL { fatal(n.tok, "nil needs a type", "") }
+}
+
+fn widen(v *Value, signed bool) *Value {
+  if v.type == MX { return v }
+  if is_const(v) {
+    if signed { return const_value(MX, v.imm) }
+    return const_value(MX, v.imm & 0xffffffff)
+  }
+  if !signed { return emit(value1(O_ZEXT32, MX, v)) }
+  r := value1(O_SEXT, MX, v)
+  r.imm = 32
+  return emit(r)
+}
+
+fn truncate(v *Value) *Value {
+  if v.type == MW { return v }
+  if is_const(v) { return const_value(MW, v.imm) }
+  return emit(value1(O_TRUNC, MW, v))
+}
+
+fn is_address(t *Type) bool {
+  return t.kind == TY_PTR || t.kind == TY_NIL || t.kind == TY_CINT || t.kind == TY_INT && t.size == 8
+}
+
+fn cast(v *Value, from *Type, to *Type, tok *Token) *Value {
+  if same_type(from, to) { return v }
+  if (from.kind == TY_PTR || to.kind == TY_PTR) && is_address(from) && is_address(to) { return v }
+  if to.kind == TY_F64 {
+    if from.kind == TY_CFLOAT { return v }
+    if from.kind == TY_CINT { return fconst_value(int_to_float_bits(v.imm)) }
+    if from.kind == TY_INT {
+      op := O_UTOF
+      if from.signed { op = O_ITOF }
+      r := value1(op, MD, v)
+      r.wide = v.type == MX
+      return emit(r)
+    }
+  }
+  if to.kind == TY_INT {
+    mt := machine_type(to)
+    if from.kind == TY_F64 || from.kind == TY_CFLOAT {
+      op := O_FTOU
+      if to.signed { op = O_FTOI }
+      r := emit(value1(op, mt, v))
+      r.wide = mt == MX
+      return narrow(r, to)
+    }
+    if is_int(from) || from.kind == TY_BOOL {
+      if mt == MX { return widen(v, from.signed) }
+      v = truncate(v)
+      if from.kind == TY_BOOL { return v }
+      if from.size < to.size && (!from.signed || to.signed) { return v }
+      if from.size == to.size && from.signed == to.signed { return v }
+      return narrow(v, to)
+    }
+  }
+  mismatch(tok, from, to)
+  return v
+}
+
+// ---- Expressions ----
+
+// Lowers n either to an address (returning true) or to a value.
+fn place(n *Node) bool {
+  switch n.kind {
+  case N_NAME:
+    s := n.name.sym
+    if s == nil { fatal(n.tok, "unknown name", n.name.s) }
+    if s.kind == S_LOCAL || s.kind == S_GLOBAL {
+      if s.v == nil { fatal(n.tok, "not a constant", n.name.s) }
+      n.type = s.type
+      n.v = s.v
+      n.off = 0
+      n.root = nil
+      if s.kind == S_GLOBAL { n.root = s }
+      return true
+    }
+  case N_DEREF:
+    rvalue(n.a)
+    if n.a.type.kind != TY_PTR { fatal(n.tok, "cannot dereference this", "") }
+    n.type = n.a.type.elem
+    layout(n.type)
+    n.v = n.a.v
+    n.off = 0
+    n.root = nil
+    return true
+  case N_INDEX:
+    place_index(n)
+    return true
+  case N_FIELD: return place_field(n)
+  }
+  rvalue_only(n)
+  return false
+}
+
+fn load_place(n *Node) {
+  t := n.type
+  if is_aggregate(t) { return }
+  base := n.v
+  access_root = n.root
+  if t.kind == TY_SLICE {
+    n.v = load_value(pointer_to(t.elem), base, n.off)
+    n.v2 = load_value(ty_int, base, n.off + 8)
+  } else {
+    n.v = load_value(t, base, n.off)
+  }
+  access_root = nil
+}
+
+fn escape(n *Node) {
+  if n.root != nil { n.root.escapes = true }
+}
+
+fn rvalue(n *Node) {
+  if place(n) {
+    if B == nil { fatal(n.tok, "not a constant", "") }
+    if is_aggregate(n.type) { fatal(n.tok, "aggregates can only be assigned", "") }
+    load_place(n)
+  }
+}
+
+fn check(ok *Value) {
+  if F.trap == nil {
+    F.trap = new_block()
+    F.trap.kind = B_TRAP
+  }
+  next := new_block()
+  branch(ok, next, F.trap)
+  B = next
+}
+
+// Evaluates the thing being indexed. Leaves the elements' address in n.a and
+// their count in n.a.v2, which stays nil for a bare pointer.
+fn index_base(n *Node) *Type {
+  a := n.a
+  is_place := place(a)
+  if a.type.kind == TY_ARRAY {
+    a.v2 = const_value(MX, a.type.len)
+    return a.type.elem
+  }
+  if is_place { load_place(a) }
+  a.off = 0
+  a.root = nil
+  t := a.type
+  if t.kind == TY_PTR {
+    a.v2 = nil
+    layout(t.elem)
+    if t.elem.kind != TY_ARRAY { return t.elem }
+    a.v2 = const_value(MX, t.elem.len)
+    return t.elem.elem
+  }
+  if t.kind != TY_SLICE { fatal(n.tok, "cannot index this", "") }
+  return t.elem
+}
+
+fn index_value(n *Node) *Value {
+  rvalue(n)
+  if !is_int(n.type) { fatal(n.tok, "index is not an integer", "") }
+  return widen(n.v, n.type.signed)
+}
+
+fn scale(index *Value, size int) *Value {
+  if is_pow2(size) { return binary(O_SHL, MX, index, const_value(MX, log2(size))) }
+  return binary(O_MUL, MX, index, const_value(MX, size))
+}
+
+fn place_index(n *Node) {
+  elem := index_base(n)
+  layout(elem)
+  i := index_value(n.b)
+  if opt_check && n.a.v2 != nil { check(compare(C_LO, i, n.a.v2)) }
+  n.type = elem
+  n.root = n.a.root
+  if is_const(i) {
+    n.v = n.a.v
+    n.off = n.a.off + i.imm * elem.size
+    return
+  }
+  n.v = binary(O_ADD, MX, n.a.v, scale(i, elem.size))
+  n.off = n.a.off
+}
+
+fn place_field(n *Node) bool {
+  a := n.a
+  is_place := place(a)
+  t := a.type
+  n.root = a.root
+  if t.kind == TY_SLICE {
+    is_len := str_eq(n.name.s, "len")
+    if !is_len && !str_eq(n.name.s, "ptr") { fatal(n.tok, "slices have .ptr and .len, not", n.name.s) }
+    n.type = pointer_to(t.elem)
+    n.v = a.v
+    n.off = a.off
+    if is_len {
+      n.type = ty_int
+      n.off += 8
+      if !is_place { n.v = a.v2 }
+    }
+    return is_place
+  }
+  n.v = a.v
+  n.off = a.off
+  if t.kind == TY_PTR {
+    if is_place { load_place(a) }
+    n.v = a.v
+    n.off = 0
+    n.root = nil
+    t = t.elem
+    layout(t)
+  }
+  if t.kind == TY_STRUCT {
+    for f := t.fields; f != nil; f = f.next {
+      if f.name == n.name {
+        n.type = f.type
+        n.off += f.off
+        return true
+      }
+    }
+  }
+  fatal(n.tok, "no such field", n.name.s)
+  return false
+}
+
+fn rvalue_only(n *Node) {
+  switch n.kind {
+  case N_INT:
+    n.type = ty_cint
+    n.v = const_value(MX, n.ival)
+  case N_FLOAT:
+    n.type = ty_cfloat
+    n.v = fconst_value(n.ival)
+  case N_BOOL:
+    n.type = ty_bool
+    n.v = const_value(MW, n.ival)
+  case N_NIL:
+    n.type = ty_nil
+    n.v = const_value(MX, 0)
+  case N_STR:
+    n.type = ty_str
+    n.v = const_value(MX, add_data(n.tok.text))
+    n.v2 = const_value(MX, n.tok.text.len)
+  case N_SIZEOF:
+    t := eval_type(n.a)
+    layout(t)
+    n.type = ty_cint
+    n.v = const_value(MX, t.size)
+  case N_NAME:
+    s := n.name.sym
+    if s.kind != S_CONST { fatal(n.tok, "not a value", n.name.s) }
+    resolve_const(s)
+    n.type = s.type
+    n.v = const_value(s.v.type, s.v.imm)
+    if s.v.op == O_FCONST { n.v = fconst_value(s.v.imm) }
+  case N_ADDR:
+    if !place(n.a) { fatal(n.tok, "cannot take this address", "") }
+    n.type = pointer_to(n.a.type)
+    if B == nil { fatal(n.tok, "not a constant", "") }
+    escape(n.a)
+    n.v = binary(O_ADD, MX, n.a.v, const_value(MX, n.a.off))
+  case N_CAST:
+    rvalue(n.a)
+    n.type = eval_type(n.b)
+    if B == nil && !is_const(n.a.v) && n.type.kind != TY_F64 { fatal(n.tok, "not a constant", "") }
+    n.v = cast(n.a.v, n.a.type, n.type, n.tok)
+  case N_UNARY: lower_unary(n)
+  case N_BIN: lower_binary(n)
+  case N_LOGIC: lower_logic(n)
+  case N_SLICE: lower_slice(n)
+  case N_NEW, N_MAKE: lower_new(n)
+  case N_CALL: lower_call(n)
+  default: fatal(n.tok, "not an expression", "")
+  }
+}
+
+fn lower_unary(n *Node) {
+  rvalue(n.a)
+  t := n.a.type
+  n.type = t
+  v := n.a.v
+  mt := v.type
+  if n.op == T_NOT {
+    if t.kind != TY_BOOL { mismatch(n.tok, t, ty_bool) }
+    n.v = binary(O_XOR, MW, v, const_value(MW, 1))
+    return
+  }
+  if mt == MD && n.op == T_MINUS {
+    if v.op == O_FCONST { n.v = fconst_value(v.imm ^ (1 << 63)) } else { n.v = emit(value1(O_FNEG, MD, v)) }
+    return
+  }
+  if !is_int(t) { fatal(n.tok, "operand is not a number", "") }
+  if n.op == T_MINUS {
+    n.v = narrow(binary(O_SUB, mt, const_value(mt, 0), v), t)
+  } else {
+    n.v = narrow(binary(O_XOR, mt, v, const_value(mt, -1)), t)
+  }
+}
+
+// Gives two operands a common type, letting untyped constants adapt.
+fn unify(a *Node, b *Node, tok *Token) {
+  if is_untyped(a.type) && !is_untyped(b.type) {
+    coerce(a, b.type)
+  } else if is_untyped(b.type) && !is_untyped(a.type) {
+    coerce(b, a.type)
+  } else if a.type.kind == TY_CINT && b.type.kind == TY_CFLOAT {
+    coerce(a, ty_cfloat)
+  } else if b.type.kind == TY_CINT && a.type.kind == TY_CFLOAT {
+    coerce(b, ty_cfloat)
+  }
+  if !same_type(a.type, b.type) { mismatch(tok, b.type, a.type) }
+}
+
+fn compare_cond(op int, unsigned bool, float bool) int {
+  switch op {
+  case T_EQ: return C_EQ
+  case T_NE: return C_NE
+  }
+  if float {
+    switch op {
+    case T_LT: return C_MI
+    case T_LE: return C_LS
+    case T_GT: return C_GT
+    }
+    return C_GE
+  }
+  if unsigned {
+    switch op {
+    case T_LT: return C_LO
+    case T_LE: return C_LS
+    case T_GT: return C_HI
+    }
+    return C_HS
+  }
+  switch op {
+  case T_LT: return C_LT
+  case T_LE: return C_LE
+  case T_GT: return C_GT
+  }
+  return C_GE
+}
+
+fn arith_op(op int, t *Type, tok *Token) int {
+  if t.kind == TY_F64 || t.kind == TY_CFLOAT {
+    switch op {
+    case T_PLUS: return O_FADD
+    case T_MINUS: return O_FSUB
+    case T_STAR: return O_FMUL
+    case T_SLASH: return O_FDIV
+    }
+    fatal(tok, "operator does not apply to floats", tok.text)
+  }
+  if t.kind == TY_BOOL {
+    if op != T_AND && op != T_OR && op != T_XOR { fatal(tok, "operator does not apply to bools", tok.text) }
+  } else if !is_int(t) {
+    fatal(tok, "operands are not numbers", "")
+  }
+  switch op {
+  case T_PLUS: return O_ADD
+  case T_MINUS: return O_SUB
+  case T_STAR: return O_MUL
+  case T_SLASH: if t.signed { return O_SDIV } else { return O_UDIV }
+  case T_PERCENT: if t.signed { return O_SREM } else { return O_UREM }
+  case T_AND: return O_AND
+  case T_OR: return O_OR
+  case T_XOR: return O_XOR
+  case T_SHL: return O_SHL
+  }
+  if t.signed { return O_SAR }
+  return O_SHR
+}
+
+fn shift_count(b *Node, mt int) *Value {
+  if !is_int(b.type) { fatal(b.tok, "shift count is not an integer", "") }
+  if mt == MW { return truncate(b.v) }
+  return widen(b.v, false)
+}
+
+// Applies op to values that already share type t.
+fn arith(op int, t *Type, a *Node, b *Node, tok *Token) *Value {
+  o := arith_op(op, t, tok)
+  if o >= O_FADD {
+    if B == nil { fatal(tok, "float arithmetic is not allowed in constants", "") }
+    return emit(value2(o, MD, a.v, b.v))
+  }
+  if B == nil && !(is_const(a.v) && is_const(b.v)) { fatal(tok, "not a constant expression", "") }
+  y := b.v
+  if op == T_SHL || op == T_SHR { y = shift_count(b, a.v.type) }
+  return narrow(binary(o, a.v.type, a.v, y), t)
+}
+
+fn lower_binary(n *Node) {
+  a := n.a
+  b := n.b
+  rvalue(a)
+  rvalue(b)
+  if n.op == T_SHL || n.op == T_SHR {
+    if !is_int(a.type) { fatal(n.tok, "cannot shift this", "") }
+    if a.type.kind == TY_CINT && !is_const(b.v) { coerce(a, ty_int) }
+    n.type = a.type
+    n.v = arith(n.op, n.type, a, b, n.tok)
+    return
+  }
+  unify(a, b, n.tok)
+  if n.op >= T_EQ && n.op <= T_GE {
+    t := a.type
+    if t.kind == TY_SLICE { fatal(n.tok, "slices cannot be compared", "") }
+    n.type = ty_bool
+    n.v = compare(compare_cond(n.op, !t.signed, a.v.type == MD), a.v, b.v)
+    return
+  }
+  n.type = a.type
+  n.v = arith(n.op, n.type, a, b, n.tok)
+}
+
+fn lower_logic(n *Node) {
+  if B == nil { fatal(n.tok, "not a constant expression", "") }
+  n.type = ty_bool
+  yes := new_block()
+  no := new_block()
+  end := new_block()
+  condition(n, yes, no)
+  yes.kind = B_JUMP
+  no.kind = B_JUMP
+  add_edge(yes, end)
+  add_edge(no, end)
+  B = end
+  n.v = value2(O_PHI, MW, const_value(MW, 1), const_value(MW, 0))
+  emit(n.v)
+}
+
+fn lower_slice(n *Node) {
+  elem := index_base(n)
+  layout(elem)
+  escape(n.a)
+  n.type = slice_of(elem)
+  low := const_value(MX, 0)
+  if n.b != nil { low = index_value(n.b) }
+  high := n.a.v2
+  if n.c != nil { high = index_value(n.c) }
+  if high == nil { fatal(n.tok, "slicing a pointer needs an upper bound", "") }
+  if opt_check {
+    if n.a.v2 != nil { check(compare(C_LS, high, n.a.v2)) }
+    check(compare(C_LS, low, high))
+  }
+  base := binary(O_ADD, MX, n.a.v, const_value(MX, n.a.off))
+  n.v = binary(O_ADD, MX, base, scale(low, elem.size))
+  n.v2 = high
+  if !is_const_of(low, 0) { n.v2 = binary(O_SUB, MX, high, low) }
+}
+
+fn lower_new(n *Node) {
+  rvalue(n.a)
+  arena := runtime("arena_alloc").params[0]
+  coerce(n.a, arena)
+  t := eval_type(n.b)
+  layout(t)
+  var args [2]*Value
+  args[0] = n.a.v
+  args[1] = const_value(MX, t.size)
+  n.type = pointer_to(t)
+  if n.kind == N_MAKE {
+    count := index_value(n.c)
+    args[1] = scale(count, t.size)
+    n.type = slice_of(t)
+    n.v2 = count
+  }
+  n.v = call_runtime("arena_alloc", MX, args[0:2])
+}
+
+fn lower_builtin(n *Node, which int) {
+  count := 0
+  for a := n.list; a != nil; a = a.next { count++ }
+  want := 1
+  switch which {
+  case BI_TRAP: want = 0
+  case BI_MULHI: want = 2
+  case BI_SYSCALL: want = 7
+  }
+  if count != want { fatal(n.tok, "wrong number of arguments for", n.name.s) }
+  a := n.list
+  if which == BI_LEN {
+    is_place := place(a)
+    n.type = ty_int
+    if a.type.kind == TY_PTR && a.type.elem.kind == TY_ARRAY { a.type = a.type.elem }
+    if a.type.kind == TY_ARRAY {
+      n.v = const_value(MX, a.type.len)
+    } else if a.type.kind == TY_SLICE {
+      n.v = a.v2
+      if is_place { n.v = load_value(ty_int, a.v, a.off + 8) }
+    } else {
+      fatal(n.tok, "len needs a slice or an array", "")
+    }
+    return
+  }
+  for arg := n.list; arg != nil; arg = arg.next { rvalue(arg) }
+  switch which {
+  case BI_SQRT, BI_FABS:
+    coerce(a, ty_f64)
+    op := O_FABS
+    if which == BI_SQRT { op = O_FSQRT }
+    n.type = ty_f64
+    n.v = emit(value1(op, MD, a.v))
+  case BI_BITS:
+    coerce(a, ty_f64)
+    n.type = ty_uint
+    n.v = emit(value1(O_FBITS, MX, a.v))
+  case BI_FROM_BITS:
+    coerce(a, ty_uint)
+    n.type = ty_f64
+    n.v = emit(value1(O_BITSF, MD, a.v))
+  case BI_CLZ, BI_CTZ:
+    coerce(a, ty_uint)
+    n.type = ty_int
+    n.v = a.v
+    if which == BI_CTZ { n.v = emit(value1(O_RBIT, MX, n.v)) }
+    n.v = emit(value1(O_CLZ, MX, n.v))
+  case BI_MULHI:
+    coerce(a, ty_uint)
+    coerce(a.next, ty_uint)
+    n.type = ty_uint
+    n.v = binary(O_MULHU, MX, a.v, a.next.v)
+  case BI_TRAP:
+    n.type = ty_void
+    B.kind = B_TRAP
+    B = new_block()
+  case BI_SYSCALL:
+    n.type = ty_int
+    v := new_value(O_SYSCALL, MX, 7)
+    i := 0
+    for arg := a; arg != nil; arg = arg.next {
+      coerce(arg, ty_int)
+      v.args[i] = arg.v
+      i++
+    }
+    n.v = emit(v)
+  }
+}
+
+fn builtin(name str) int {
+  if str_eq(name, "len") { return BI_LEN }
+  if str_eq(name, "sqrt") { return BI_SQRT }
+  if str_eq(name, "fabs") { return BI_FABS }
+  if str_eq(name, "bits") { return BI_BITS }
+  if str_eq(name, "from_bits") { return BI_FROM_BITS }
+  if str_eq(name, "clz") { return BI_CLZ }
+  if str_eq(name, "ctz") { return BI_CTZ }
+  if str_eq(name, "mulhi") { return BI_MULHI }
+  if str_eq(name, "trap") { return BI_TRAP }
+  if str_eq(name, "syscall") { return BI_SYSCALL }
+  return 0
+}
+
+fn lower_call(n *Node) {
+  if B == nil { fatal(n.tok, "not a constant expression", "") }
+  s := n.name.sym
+  if s == nil {
+    which := builtin(n.name.s)
+    if which == 0 { fatal(n.tok, "unknown function", n.name.s) }
+    lower_builtin(n, which)
+    return
+  }
+  if s.kind != S_FUNC { fatal(n.tok, "not a function", n.name.s) }
+  f := s.func
+  v := new_value(O_CALL, machine_type(f.ret), f.words)
+  v.func = f
+  f.callers++
+  i := 0
+  word := 0
+  for a := n.list; a != nil; a = a.next {
+    if i == f.params.len { fatal(n.tok, "too many arguments for", n.name.s) }
+    rvalue(a)
+    coerce(a, f.params[i])
+    v.args[word] = a.v
+    if type_words(f.params[i]) == 2 { v.args[word + 1] = a.v2 }
+    word += type_words(f.params[i])
+    i++
+  }
+  if i < f.params.len { fatal(n.tok, "too few arguments for", n.name.s) }
+  n.type = f.ret
+  n.v = emit(v)
+  if f.ret.kind == TY_SLICE { n.v2 = emit(value1(O_RES2, MX, v)) }
+}
+
+// ---- Control flow ----
+
+fn jump(to *Block) {
+  B.kind = B_JUMP
+  add_edge(B, to)
+}
+
+fn branch(c *Value, yes *Block, no *Block) {
+  B.kind = B_BRANCH
+  B.ctl = make(&ga, *Value, 1)
+  B.ctl[0] = c
+  add_edge(B, yes)
+  add_edge(B, no)
+}
+
+fn condition(n *Node, yes *Block, no *Block) {
+  if n.kind == N_LOGIC {
+    next := new_block()
+    if n.op == T_ANDAND { condition(n.a, next, no) } else { condition(n.a, yes, next) }
+    B = next
+    condition(n.b, yes, no)
+    return
+  }
+  if n.kind == N_UNARY && n.op == T_NOT {
+    condition(n.a, no, yes)
+    return
+  }
+  rvalue(n)
+  if n.type.kind != TY_BOOL { mismatch(n.tok, n.type, ty_bool) }
+  branch(n.v, yes, no)
+}
+
+fn lower_block(n *Node) {
+  outer := scope
+  for s := n.list; s != nil; s = s.next { lower_statement(s) }
+  leave_scope(outer)
+}
+
+fn lower_if(n *Node) {
+  yes := new_block()
+  end := new_block()
+  no := end
+  if n.c != nil { no = new_block() }
+  condition(n.a, yes, no)
+  B = yes
+  lower_block(n.b)
+  jump(end)
+  if n.c != nil {
+    B = no
+    if n.c.kind == N_IF { lower_if(n.c) } else { lower_block(n.c) }
+    jump(end)
+  }
+  B = end
+}
+
+// Loops are rotated: the condition is tested once before entry and then at
+// the bottom, so each iteration takes a single branch.
+fn lower_for(n *Node) {
+  outer := scope
+  outer_break := break_to
+  outer_continue := continue_to
+  body := new_block()
+  next := new_block()
+  end := new_block()
+  if n.a != nil { lower_statement(n.a) }
+  if n.b != nil { condition(n.b, body, end) } else { jump(body) }
+  B = body
+  break_to = end
+  continue_to = next
+  lower_block(n.d)
+  jump(next)
+  B = next
+  if n.c != nil { lower_statement(n.c) }
+  if n.b != nil { condition(n.b, body, end) } else { jump(body) }
+  B = end
+  break_to = outer_break
+  continue_to = outer_continue
+  leave_scope(outer)
+}
+
+struct Label {
+  value int
+  block *Block
+}
+
+fn lower_switch(n *Node) {
+  rvalue(n.a)
+  default_type(n.a)
+  if !is_int(n.a.type) { fatal(n.tok, "can only switch on integers", "") }
+  count := 0
+  for c := n.list; c != nil; c = c.next {
+    for l := c.list; l != nil; l = l.next { count++ }
+  }
+  labels := make(&ga, Label, count)
+  end := new_block()
+  otherwise := end
+  head := B
+  k := 0
+  for c := n.list; c != nil; c = c.next {
+    b := new_block()
+    if c.list == nil { otherwise = b }
+    for l := c.list; l != nil; l = l.next {
+      B = head
+      rvalue(l)
+      coerce(l, n.a.type)
+      if !is_const(l.v) { fatal(l.tok, "case is not a constant", "") }
+      // Insertion sort keeps the labels ordered for the table and the search.
+      i := k
+      for ; i > 0 && labels[i - 1].value >= l.v.imm; i-- {
+        if labels[i - 1].value == l.v.imm { fatal(l.tok, "duplicate case", "") }
+        labels[i] = labels[i - 1]
+      }
+      labels[i].value = l.v.imm
+      labels[i].block = b
+      k++
+    }
+    B = b
+    lower_block(c.a)
+    jump(end)
+  }
+  B = head
+  select_label(n.a.v, labels, otherwise)
+  B = end
+}
+
+fn select_label(v *Value, labels []Label, otherwise *Block) {
+  n := labels.len
+  if n == 0 {
+    jump(otherwise)
+    return
+  }
+  low := labels[0].value
+  range := labels[n - 1].value - low + 1
+  if n >= 5 && range > 0 && range <= n * 3 + 8 {
+    B.kind = B_SWITCH
+    B.ctl = make(&ga, *Value, 1)
+    B.ctl[0] = v
+    B.imm = low
+    B.table = make(&ga, int, range)
+    add_edge(B, otherwise)
+    for i := 0; i < n; i++ {
+      k := 0
+      for k < B.succs.n && B.succs.at[k] != labels[i].block { k++ }
+      if k == B.succs.n { add_edge(B, labels[i].block) }
+      B.table[labels[i].value - low] = k
+    }
+    return
+  }
+  if n <= 4 {
+    for i := 0; i < n; i++ {
+      next := otherwise
+      if i < n - 1 { next = new_block() }
+      branch(compare(C_EQ, v, const_value(v.type, labels[i].value)), labels[i].block, next)
+      B = next
+    }
+    return
+  }
+  half := n / 2
+  left := new_block()
+  right := new_block()
+  branch(compare(C_LT, v, const_value(v.type, labels[half].value)), left, right)
+  B = left
+  select_label(v, labels[0:half], otherwise)
+  B = right
+  select_label(v, labels[half:n], otherwise)
+}
+
+fn lower_assign(n *Node) {
+  if !place(n.a) { fatal(n.tok, "cannot assign to this", "") }
+  t := n.a.type
+  dst := n.a.v
+  off := n.a.off
+  root := n.a.root
+  if n.op != 0 {
+    if is_aggregate(t) || t.kind == TY_SLICE { fatal(n.tok, "operator does not apply here", "") }
+    load_place(n.a)
+    rvalue(n.b)
+    if n.op != T_SHL && n.op != T_SHR { coerce(n.b, t) }
+    x := arith(n.op, t, n.a, n.b, n.tok)
+    access_root = root
+    store_value(t, dst, off, x, nil)
+    access_root = nil
+    return
+  }
+  if is_aggregate(t) {
+    if !place(n.b) { mismatch(n.b.tok, n.b.type, t) }
+    if !same_type(n.b.type, t) { mismatch(n.b.tok, n.b.type, t) }
+    escape(n.a)
+    escape(n.b)
+    copy_memory(t, dst, off, n.b.v, n.b.off)
+    return
+  }
+  rvalue(n.b)
+  coerce(n.b, t)
+  access_root = root
+  store_value(t, dst, off, n.b.v, n.b.v2)
+  access_root = nil
+}
+
+fn lower_statement(n *Node) {
+  switch n.kind {
+  case N_BLOCK: lower_block(n)
+  case N_IF: lower_if(n)
+  case N_FOR: lower_for(n)
+  case N_SWITCH: lower_switch(n)
+  case N_ASSIGN: lower_assign(n)
+  case N_EXPR:
+    if n.a.kind != N_CALL { fatal(n.tok, "this expression does nothing", "") }
+    rvalue(n.a)
+  case N_DEFINE:
+    rvalue(n.a)
+    default_type(n.a)
+    s := declare_local(n.name, n, n.a.type)
+    store_value(s.type, s.v, 0, n.a.v, n.a.v2)
+  case N_VAR:
+    t := eval_type(n.a)
+    layout(t)
+    if n.b != nil {
+      if is_aggregate(t) { fatal(n.tok, "assign aggregates separately", "") }
+      rvalue(n.b)
+      coerce(n.b, t)
+    }
+    s := declare_local(n.name, n, t)
+    if n.b != nil { store_value(t, s.v, 0, n.b.v, n.b.v2) } else { zero_memory(t, s.v, 0) }
+  case N_RETURN:
+    if n.a != nil {
+      rvalue(n.a)
+      coerce(n.a, F.ret)
+      words := type_words(F.ret)
+      B.ctl = make(&ga, *Value, words)
+      B.ctl[0] = n.a.v
+      if words == 2 { B.ctl[1] = n.a.v2 }
+    } else if F.ret.kind != TY_VOID {
+      fatal(n.tok, "missing return value", "")
+    }
+    B.kind = B_RET
+    B = new_block()
+  case N_BREAK, N_CONTINUE:
+    to := break_to
+    if n.kind == N_CONTINUE { to = continue_to }
+    if to == nil { fatal(n.tok, "not inside a loop", "") }
+    jump(to)
+    B = new_block()
+  default: fatal(n.tok, "unexpected declaration", "")
+  }
+}

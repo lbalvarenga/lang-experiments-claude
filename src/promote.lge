@@ -1,0 +1,188 @@
+// Turns stack slots into SSA values. A slot qualifies when it's only ever the
+// address of loads and stores; each distinct offset in it becomes a variable.
+
+struct Var {
+  slot *Value
+  off int
+  mem int
+  type int
+  next *Var
+  defs Blocks
+  cur *Value
+}
+
+struct Undo {
+  v *Var
+  old *Value
+  next *Undo
+}
+
+struct VarList {
+  first *Var
+  bad bool
+}
+
+var slot_vars []VarList
+var undo *Undo
+
+fn find_var(slot *Value, v *Value) *Var {
+  l := &slot_vars[slot.mark]
+  size := mem_size(v.mem)
+  for x := l.first; x != nil; x = x.next {
+    if x.off == v.imm && x.mem == v.mem { return x }
+    if v.imm < x.off + mem_size(x.mem) && x.off < v.imm + size { l.bad = true }
+  }
+  x := new(&ga, Var)
+  x.slot = slot
+  x.off = v.imm
+  x.mem = v.mem
+  x.type = MW
+  if v.mem == M_64 { x.type = MX }
+  if v.mem == M_D { x.type = MD }
+  x.next = l.first
+  l.first = x
+  return x
+}
+
+fn address_arg(v *Value) int {
+  if v.op == O_STORE { return 1 }
+  return 0
+}
+
+fn mark_bad(v *Value) {
+  if v.op == O_SLOT { slot_vars[v.mark].bad = true }
+}
+
+fn promotable(v *Value) *Value {
+  if v.op != O_LOAD && v.op != O_STORE { return nil }
+  s := resolve(v.args[address_arg(v)])
+  if s.op != O_SLOT || slot_vars[s.mark].bad { return nil }
+  return s
+}
+
+fn zero_of(type int) *Value {
+  if type == MD { return fconst_value(0) }
+  return const_value(type, 0)
+}
+
+fn push_def(v *Var, x *Value) {
+  u := new(&ga, Undo)
+  u.v = v
+  u.old = v.cur
+  u.next = undo
+  undo = u
+  v.cur = x
+}
+
+fn rename(b *Block) {
+  saved := undo
+  for v := b.first; v != nil; {
+    next := v.next
+    if v.op == O_PHI && v.link != nil {
+      push_def(v.link as *Var, v)
+    } else {
+      s := promotable(v)
+      if s != nil {
+        x := find_var(s, v)
+        if v.op == O_STORE {
+          push_def(x, resolve(v.args[0]))
+        } else {
+          if x.cur == nil { x.cur = zero_of(x.type) }
+          replace(v, x.cur)
+        }
+        unlink(v)
+      }
+    }
+    v = next
+  }
+  for i := 0; i < b.succs.n; i++ {
+    s := b.succs.at[i]
+    k := pred_index(s, b)
+    for v := s.first; v != nil && v.op == O_PHI; v = v.next {
+      if v.link == nil { continue }
+      x := v.link as *Var
+      if x.cur == nil { v.args[k] = zero_of(x.type) } else { v.args[k] = x.cur }
+    }
+  }
+  for c := b.dom_first; c != nil; c = c.dom_next { rename(c) }
+  for undo != saved {
+    undo.v.cur = undo.old
+    undo = undo.next
+  }
+}
+
+fn promote(f *Func) bool {
+  count := 0
+  for v := f.entry.first; v != nil; v = v.next {
+    if v.op == O_SLOT {
+      v.mark = count
+      count++
+    }
+  }
+  if count == 0 { return false }
+  slot_vars = make(&ga, VarList, count)
+
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; v = v.next {
+      if v.op == O_PHI { v.link = nil }
+      skip := -1
+      if v.op == O_LOAD || v.op == O_STORE { skip = address_arg(v) }
+      for j := 0; j < v.args.len; j++ {
+        a := resolve(v.args[j])
+        v.args[j] = a
+        if j != skip { mark_bad(a) }
+      }
+      if skip >= 0 && v.args[skip].op == O_SLOT {
+        x := find_var(v.args[skip], v)
+        if v.op == O_STORE && (x.defs.n == 0 || x.defs.at[x.defs.n - 1] != b) { push_block(&x.defs, b) }
+      }
+    }
+    for j := 0; j < b.ctl.len; j++ { mark_bad(resolve(b.ctl[j])) }
+  }
+
+  compute_frontiers(f)
+  any := false
+  for i := 0; i < count; i++ {
+    if slot_vars[i].bad { continue }
+    for x := slot_vars[i].first; x != nil; x = x.next {
+      any = true
+      order_mark++
+      for k := 0; k < x.defs.n; k++ {
+        b := x.defs.at[k]
+        for d := 0; d < b.frontier.n; d++ {
+          y := b.frontier.at[d]
+          if y.mark == order_mark { continue }
+          y.mark = order_mark
+          phi := new_value(O_PHI, x.type, y.preds.n)
+          phi.link = x as *Value
+          prepend(y, phi)
+          push_block(&x.defs, y)
+        }
+      }
+    }
+  }
+  if any {
+    undo = nil
+    rename(f.entry)
+  }
+  for v := f.entry.first; v != nil; {
+    next := v.next
+    if v.op == O_SLOT && !slot_vars[v.mark].bad { unlink(v) }
+    v = next
+  }
+  return any
+}
+
+fn compute_frontiers(f *Func) {
+  for i := 0; i < f.blocks.n; i++ { f.blocks.at[i].frontier.n = 0 }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if b.preds.n < 2 { continue }
+    for j := 0; j < b.preds.n; j++ {
+      for r := b.preds.at[j]; r != b.idom; r = r.idom {
+        if r.frontier.n == 0 || r.frontier.at[r.frontier.n - 1] != b { push_block(&r.frontier, b) }
+      }
+    }
+  }
+}
