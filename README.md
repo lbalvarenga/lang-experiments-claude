@@ -17,3 +17,27 @@ how the language should look like, and it's something we'll fine tune as we go.
 ## About
 
 The language shall be called LanguageExperiment (extension .lge).
+
+## Usage
+
+Needs an AArch64 Linux machine with GCC, make and Python 3. The benchmarks also use Valgrind.
+
+    make            # bootstrap build/lgec from the C seed
+    make test       # language tests, diagnostics, and differential fuzzing against GCC
+    make bench      # compare with GCC and write bench/results.md
+
+    build/lgec -o hello lib/std.lge hello.lge
+
+`lgec -check` adds bounds checks, `-no-fuse` keeps multiplications and additions separate, and
+`-dump name` prints a function's IR.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `docs/` | [Grammar](docs/grammar.ebnf), [language](docs/language.md), [compiler](docs/compiler.md), [benchmarks](docs/benchmarks.md) |
+| `seed/` | Bootstrap compiler in C |
+| `src/` | The compiler, in LGE |
+| `lib/` | Arenas, output, files and program startup |
+| `tests/` | Test runner, fuzzer and test-case reducer |
+| `bench/` | Benchmark programs in C and LGE, and the harness |
