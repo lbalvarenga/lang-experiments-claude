@@ -1,0 +1,181 @@
+struct Pair {
+  a int
+  b u8
+  s str
+  next *Pair
+}
+
+struct Grid {
+  cells [4][3]i32
+  tag u16
+}
+
+enum { RED, GREEN, BLUE = 10, WHITE, }
+const KB = 1 << 10
+const LIMIT = KB * 2 - 1
+
+var counter int
+var start int = 77
+var ratio f64 = 2.5
+var grid Grid
+var table [300]u8
+
+fn fib(n int) int {
+  if n < 2 { return n }
+  return fib(n - 1) + fib(n - 2)
+}
+
+fn bump() bool {
+  counter++
+  return true
+}
+
+fn tail(s str, n int) str { return s[n:] }
+
+fn sum(xs []int) int {
+  t := 0
+  for i := 0; i < xs.len; i++ { t += xs[i] }
+  return t
+}
+
+fn many(a int, b f64, s str, c u8, d i32, e f64, f *int, g int, h int, i int, j int) f64 {
+  *f += a + g * 2 + h * 3 + i * 5 + j * 7
+  return b * e + (c as int + d as int + s.len) as f64
+}
+
+fn classify(x int) int {
+  switch x {
+  case 0: return 100
+  case 1, 2: return 101
+  case 3: return 103
+  case 4: return 104
+  case 7: return 107
+  case 9: return 109
+  default: return -1
+  }
+}
+
+fn sparse(x int) str {
+  switch x {
+  case -5000: return "a"
+  case 12: return "b"
+  case 900: return "c"
+  case 100000: return "d"
+  case 100001: return "e"
+  case 1 << 40: return "f"
+  }
+  return "?"
+}
+
+fn line(label str, x int) {
+  print(label)
+  print(" ")
+  print_int(x)
+  print("\n")
+}
+
+fn swap(a *int, b *int) {
+  t := *a
+  *a = *b
+  *b = t
+}
+
+fn gcd(a int, b int) int {
+  for b != 0 {
+    t := a % b
+    a = b
+    b = t
+  }
+  return a
+}
+
+fn main(args []str) int {
+  var arena Arena
+  line("fib", fib(20))
+  line("const", LIMIT + BLUE + WHITE + GREEN)
+  line("global", start)
+
+  // Short circuits must not evaluate the right side.
+  if false && bump() { print("bad\n") }
+  if true || bump() { line("counter", counter) }
+  both := bump() && bump()
+  if both { line("counter", counter) }
+
+  xs := make(&arena, int, 10)
+  for i := 0; i < len(xs); i++ { xs[i] = i * i }
+  line("sum", sum(xs))
+  line("slice", sum(xs[2:5]) + sum(xs[8:]) + sum(xs[:2]))
+  print(tail("hello world", 6))
+  print("\n")
+
+  head := nil as *Pair
+  for i := 0; i < 5; i++ {
+    p := new(&arena, Pair)
+    p.a = i
+    p.b = (i * 100) as u8
+    p.s = "abcdefgh"[i:i + 2]
+    p.next = head
+    head = p
+  }
+  for p := head; p != nil; p = p.next {
+    print(p.s)
+    line("", p.a * 1000 + p.b as int)
+  }
+
+  var copy Pair
+  copy = *head
+  copy.a += 5
+  line("copy", copy.a * 10 + head.a)
+
+  for i := 0; i < 4; i++ {
+    for j := 0; j < 3; j++ { grid.cells[i][j] = (i * 10 + j) as i32 }
+  }
+  var local Grid
+  local = grid
+  t := 0
+  for i := 3; i >= 0; i-- { t = t * 3 + local.cells[i][i % 3] as int }
+  line("grid", t)
+
+  acc := 1
+  r := many(1, 1.5, "xyz", 200, -7, 4.0, &acc, 2, 3, 4, 5)
+  line("many", acc)
+  print_f64(r, 3)
+  print("\n")
+
+  for i := -1; i < 11; i++ { print_int(classify(i)); print(" ") }
+  print("\n")
+  print(sparse(-5000)); print(sparse(12)); print(sparse(13)); print(sparse(1 << 40)); print(sparse(100001))
+  print("\n")
+
+  a := 3
+  b := 4
+  swap(&a, &b)
+  line("swap", a * 10 + b)
+  line("gcd", gcd(1071, 462))
+
+  // break and continue belong to the loop, even inside a switch.
+  n := 0
+  for i := 0; i < 100; i++ {
+    switch i % 5 {
+    case 1: continue
+    case 3: if i > 20 { break }
+    }
+    n += i
+  }
+  line("loop", n)
+
+  for i := 0; i < len(table); i++ { table[i] = i as u8 }
+  t = 0
+  for i := 0; i < len(table); i++ { t += table[i] as int }
+  line("bytes", t)
+  x := from_bits(bits(ratio) + (1 as uint << 52))
+  print_f64(x, 2)
+  print(" ")
+  print_f64(-0.125, 4)
+  print(" ")
+  print_f64(sqrt(2.0), 9)
+  print(" ")
+  print_f64(1e15 / 7.0 - 142857142857142.0, 5)
+  print("\n")
+  return 0
+}
