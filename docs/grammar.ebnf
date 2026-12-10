@@ -1,0 +1,66 @@
+(* LanguageExperiment (.lge) grammar, ISO-14977-flavoured EBNF.
+
+   Lexical note: a newline becomes ";" when the last token on the line is an
+   identifier, a literal, one of  true false nil return break continue,  or one
+   of  ) ] } ++ -- .  A ";" may be omitted before "}".                        *)
+
+program      = { top_decl, ";" } ;
+top_decl     = const_decl | enum_decl | struct_decl | var_decl | func_decl ;
+
+const_decl   = "const", ident, "=", expr ;
+enum_decl    = "enum", "{", [ enum_item, { ",", enum_item }, [ "," ] ], "}" ;
+enum_item    = ident, [ "=", expr ] ;
+struct_decl  = "struct", ident, "{", { ident, type, ";" }, "}" ;
+var_decl     = "var", ident, type, [ "=", expr ] ;
+func_decl    = "fn", ident, "(", [ param, { ",", param } ], ")", [ type ], block ;
+param        = ident, type ;
+
+type         = ident
+             | "*", type
+             | "[", "]", type
+             | "[", expr, "]", type ;
+
+block        = "{", { statement, ";" }, "}" ;
+statement    = var_decl | simple | if_stmt | for_stmt | switch_stmt | block
+             | "return", [ expr ] | "break" | "continue" ;
+simple       = ident, ":=", expr
+             | expr, [ assign_op, expr | "++" | "--" ] ;
+assign_op    = "=" | "+=" | "-=" | "*=" | "/=" | "%="
+             | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+if_stmt      = "if", expr, block, [ "else", ( if_stmt | block ) ] ;
+for_stmt     = "for", [ expr | [ simple ], ";", [ expr ], ";", [ simple ] ], block ;
+switch_stmt  = "switch", expr, "{", { case_clause }, "}" ;
+case_clause  = ( "case", expr, { ",", expr } | "default" ), ":", { statement, ";" } ;
+
+expr         = and_expr, { "||", and_expr } ;
+and_expr     = cmp_expr, { "&&", cmp_expr } ;
+cmp_expr     = add_expr, { ( "==" | "!=" | "<" | "<=" | ">" | ">=" ), add_expr } ;
+add_expr     = mul_expr, { ( "+" | "-" | "|" | "^" ), mul_expr } ;
+mul_expr     = cast_expr, { ( "*" | "/" | "%" | "<<" | ">>" | "&" ), cast_expr } ;
+cast_expr    = unary, { "as", type } ;
+unary        = { "-" | "!" | "~" | "*" | "&" }, postfix ;
+postfix      = primary, { ".", ident
+                        | "[", expr, "]"
+                        | "[", [ expr ], ":", [ expr ], "]" } ;
+primary      = ident | int_lit | float_lit | char_lit | string_lit
+             | "true" | "false" | "nil"
+             | "(", expr, ")"
+             | ident, "(", [ expr, { ",", expr } ], ")"
+             | "sizeof", "(", type, ")"
+             | "new", "(", expr, ",", type, ")"
+             | "make", "(", expr, ",", type, ",", expr, ")" ;
+
+ident        = letter, { letter | digit } ;
+int_lit      = digit, { digit | "_" }
+             | "0x", hex, { hex | "_" }
+             | "0b", ( "0" | "1" ), { "0" | "1" | "_" } ;
+float_lit    = digit, { digit }, ".", digit, { digit }, [ exponent ]
+             | digit, { digit }, exponent ;
+exponent     = ( "e" | "E" ), [ "+" | "-" ], digit, { digit } ;
+char_lit     = "'", ( char | escape ), "'" ;
+string_lit   = '"', { char | escape }, '"' ;
+escape       = "\", ( "n" | "t" | "r" | "0" | "\" | "'" | '"' | "x", hex, hex ) ;
+letter       = "a".."z" | "A".."Z" | "_" ;
+digit        = "0".."9" ;
+hex          = digit | "a".."f" | "A".."F" ;
+comment      = "//", { any character except newline } ;
