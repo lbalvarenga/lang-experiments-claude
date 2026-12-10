@@ -1,0 +1,30 @@
+// Prints x with a fixed number of digits after the point, rounding half up on
+// the scaled value. Exact for magnitudes below 2^53 / 10^digits.
+fn put_f64(o *Out, x f64, digits int) {
+  if bits(x) >> 63 != 0 {
+    put_byte(o, '-')
+    x = -x
+  }
+  if x != x {
+    put_str(o, "nan")
+    return
+  }
+  if x > 1e18 {
+    put_str(o, "huge")
+    return
+  }
+  scale := 1
+  for i := 0; i < digits; i++ { scale *= 10 }
+  whole := x as int
+  part := ((x - whole as f64) * scale as f64 + 0.5) as int
+  if part >= scale {
+    whole++
+    part -= scale
+  }
+  put_int(o, whole)
+  if digits == 0 { return }
+  put_byte(o, '.')
+  for scale = scale / 10; scale > 0; scale /= 10 { put_byte(o, (part / scale % 10) as u8 + '0') }
+}
+
+fn print_f64(x f64, digits int) { put_f64(&stdout, x, digits) }

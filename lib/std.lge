@@ -1,0 +1,222 @@
+const SYS_OPENAT = 56
+const SYS_CLOSE = 57
+const SYS_READ = 63
+const SYS_WRITE = 64
+const SYS_EXIT_GROUP = 94
+const SYS_MUNMAP = 215
+const SYS_MMAP = 222
+
+const AT_FDCWD = -100
+const ARENA_CHUNK = 1 << 20
+
+struct Chunk {
+  prev *Chunk
+  size int
+}
+
+struct Arena {
+  cur int
+  end int
+  chunk *Chunk
+}
+
+fn arena_grow(a *Arena, size int) *u8 {
+  want := ARENA_CHUNK
+  if a.chunk != nil { want = a.chunk.size * 2 }
+  if want > 1 << 28 { want = 1 << 28 }
+  if want < size + sizeof(Chunk) { want = (size + sizeof(Chunk) + 4095) & ~4095 }
+  p := syscall(SYS_MMAP, 0, want, 3, 0x22, -1, 0)
+  if p < 0 && p > -4096 { die("out of memory") }
+  c := p as *Chunk
+  c.prev = a.chunk
+  c.size = want
+  a.chunk = c
+  a.cur = p + sizeof(Chunk) + size
+  a.end = p + want
+  return (p + sizeof(Chunk)) as *u8
+}
+
+// Memory is zeroed: fresh from mmap, or cleared by arena_reset.
+fn arena_alloc(a *Arena, size int) *u8 {
+  n := (size + 7) & ~7
+  p := a.cur
+  if n > a.end - p { return arena_grow(a, n) }
+  a.cur = p + n
+  return p as *u8
+}
+
+fn arena_drop(c *Chunk) {
+  for c != nil {
+    prev := c.prev
+    syscall(SYS_MUNMAP, c as int, c.size, 0, 0, 0, 0)
+    c = prev
+  }
+}
+
+fn arena_reset(a *Arena) {
+  c := a.chunk
+  if c == nil { return }
+  arena_drop(c.prev)
+  c.prev = nil
+  start := c as int + sizeof(Chunk)
+  mem_zero(start as *u8, a.cur - start)
+  a.cur = start
+}
+
+fn arena_free(a *Arena) {
+  arena_drop(a.chunk)
+  a.chunk = nil
+  a.cur = 0
+  a.end = 0
+}
+
+fn mem_zero(p *u8, n int) {
+  w := p as *u64
+  words := n >> 3
+  for i := 0; i < words; i++ { w[i] = 0 }
+  for i := words << 3; i < n; i++ { p[i] = 0 }
+}
+
+fn mem_copy(dst *u8, src *u8, n int) {
+  for i := 0; i < n; i++ { dst[i] = src[i] }
+}
+
+fn str_eq(a str, b str) bool {
+  if a.len != b.len { return false }
+  for i := 0; i < a.len; i++ {
+    if a[i] != b[i] { return false }
+  }
+  return true
+}
+
+struct Out {
+  fd int
+  n int
+  buf [65536]u8
+}
+
+var stdout Out
+var stderr Out
+
+fn write_all(fd int, s str) {
+  done := 0
+  for done < s.len {
+    n := syscall(SYS_WRITE, fd, (s.ptr as int) + done, s.len - done, 0, 0, 0)
+    if n <= 0 { syscall(SYS_EXIT_GROUP, 74, 0, 0, 0, 0, 0) }
+    done += n
+  }
+}
+
+fn flush(o *Out) {
+  write_all(o.fd, o.buf[0:o.n])
+  o.n = 0
+}
+
+fn put_byte(o *Out, c u8) {
+  if o.n == len(o.buf) { flush(o) }
+  o.buf[o.n] = c
+  o.n++
+}
+
+fn put_str(o *Out, s str) {
+  for i := 0; i < s.len; i++ { put_byte(o, s[i]) }
+}
+
+fn put_uint(o *Out, x uint) {
+  var d [20]u8
+  n := 0
+  for {
+    d[n] = (x % 10) as u8 + '0'
+    n++
+    x /= 10
+    if x == 0 { break }
+  }
+  for n > 0 {
+    n--
+    put_byte(o, d[n])
+  }
+}
+
+fn put_int(o *Out, x int) {
+  if x < 0 {
+    put_byte(o, '-')
+    put_uint(o, (-x) as uint)
+    return
+  }
+  put_uint(o, x as uint)
+}
+
+fn put_hex(o *Out, x uint, digits int) {
+  for i := digits - 1; i >= 0; i-- {
+    put_byte(o, "0123456789abcdef"[(x >> (i * 4)) as int & 15])
+  }
+}
+
+fn print(s str) { put_str(&stdout, s) }
+fn print_int(x int) { put_int(&stdout, x) }
+fn print_hex(x uint, digits int) { put_hex(&stdout, x, digits) }
+
+fn exit(code int) {
+  flush(&stdout)
+  flush(&stderr)
+  syscall(SYS_EXIT_GROUP, code, 0, 0, 0, 0, 0)
+  trap()
+}
+
+fn die(msg str) {
+  put_str(&stderr, msg)
+  put_byte(&stderr, '\n')
+  exit(1)
+}
+
+fn parse_int(s str) int {
+  n := 0
+  i := 0
+  if s.len > 0 && s[0] == '-' { i = 1 }
+  for ; i < s.len; i++ { n = n * 10 + (s[i] - '0') as int }
+  if s.len > 0 && s[0] == '-' { return -n }
+  return n
+}
+
+fn arg_int(args []str, i int, otherwise int) int {
+  if i < args.len { return parse_int(args[i]) }
+  return otherwise
+}
+
+// The path must be NUL-terminated, as argv strings are.
+fn read_file(a *Arena, path str) str {
+  fd := syscall(SYS_OPENAT, AT_FDCWD, path.ptr as int, 0, 0, 0, 0)
+  if fd < 0 {
+    put_str(&stderr, path)
+    die(": cannot open")
+  }
+  buf := make(a, u8, 1 << 16)
+  n := 0
+  for {
+    if n == buf.len {
+      bigger := make(a, u8, buf.len * 2)
+      mem_copy(bigger.ptr, buf.ptr, n)
+      buf = bigger
+    }
+    got := syscall(SYS_READ, fd, (buf.ptr as int) + n, buf.len - n, 0, 0, 0)
+    if got <= 0 { break }
+    n += got
+  }
+  syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+  return buf[0:n]
+}
+
+fn rt_start(sp *int) {
+  stdout.fd = 1
+  stderr.fd = 2
+  var a Arena
+  args := make(&a, str, *sp)
+  argv := (sp as int + 8) as **u8
+  for i := 0; i < args.len; i++ {
+    p := argv[i]
+    n := 0
+    for p[n] != 0 { n++ }
+    args[i] = p[0:n]
+  }
+  exit(main(args))
+}
