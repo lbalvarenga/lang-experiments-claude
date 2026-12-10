@@ -1,0 +1,38 @@
+// gemm, PolyBench/C 4.2 (linear-algebra/blas), with its loop order.
+const NI = 320
+const NJ = 320
+const NK = 320
+
+var A [NI][NK]f64
+var B [NK][NJ]f64
+var C [NI][NJ]f64
+
+fn gemm(alpha f64, beta f64) {
+  for i := 0; i < NI; i++ {
+    for j := 0; j < NJ; j++ { C[i][j] *= beta }
+    for k := 0; k < NK; k++ {
+      for j := 0; j < NJ; j++ { C[i][j] += alpha * A[i][k] * B[k][j] }
+    }
+  }
+}
+
+fn main(args []str) int {
+  rounds := arg_int(args, 1, 60)
+  for i := 0; i < NI; i++ {
+    for j := 0; j < NJ; j++ { C[i][j] = ((i * j + 1) % NI) as f64 / NI }
+  }
+  for i := 0; i < NI; i++ {
+    for j := 0; j < NK; j++ { A[i][j] = (i * (j + 1) % NK) as f64 / NK }
+  }
+  for i := 0; i < NK; i++ {
+    for j := 0; j < NJ; j++ { B[i][j] = (i * (j + 2) % NJ) as f64 / NJ }
+  }
+  for r := 0; r < rounds; r++ { gemm(1.5, 0.5) }
+  sum := 0.0
+  for i := 0; i < NI; i++ {
+    for j := 0; j < NJ; j++ { sum += C[i][j] }
+  }
+  print_f64(sum / (NI * NJ), 6)
+  print("\n")
+  return 0
+}

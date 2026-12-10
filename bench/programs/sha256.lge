@@ -1,0 +1,73 @@
+// SHA-256, FIPS 180-4.
+var K [64]u32
+
+fn ror(x u32, n u32) u32 { return x >> n | x << (32 - n) }
+
+fn compress(s *[8]u32, p []u8) {
+  var w [64]u32
+  for i := 0; i < 16; i++ {
+    w[i] = p[i * 4] as u32 << 24 | p[i * 4 + 1] as u32 << 16 | p[i * 4 + 2] as u32 << 8 | p[i * 4 + 3] as u32
+  }
+  for i := 16; i < 64; i++ {
+    s0 := ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ w[i - 15] >> 3
+    s1 := ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ w[i - 2] >> 10
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1
+  }
+  a := s[0]
+  b := s[1]
+  c := s[2]
+  d := s[3]
+  e := s[4]
+  f := s[5]
+  g := s[6]
+  h := s[7]
+  for i := 0; i < 64; i++ {
+    t1 := h + (ror(e, 6) ^ ror(e, 11) ^ ror(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]
+    t2 := (ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))
+    h = g
+    g = f
+    f = e
+    e = d + t1
+    d = c
+    c = b
+    b = a
+    a = t1 + t2
+  }
+  s[0] += a
+  s[1] += b
+  s[2] += c
+  s[3] += d
+  s[4] += e
+  s[5] += f
+  s[6] += g
+  s[7] += h
+}
+
+fn parse_hex(out []u32, text str) {
+  for i := 0; i < out.len; i++ {
+    x := 0 as u32
+    for j := 0; j < 8; j++ {
+      c := text[i * 8 + j]
+      d := c - '0'
+      if c >= 'a' { d = c - 'a' + 10 }
+      x = x << 4 | d as u32
+    }
+    out[i] = x
+  }
+}
+
+var buf [1 << 16]u8
+
+fn main(args []str) int {
+  rounds := arg_int(args, 1, 2000)
+  parse_hex(K[:], "428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2")
+  var s [8]u32
+  parse_hex(s[:], "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19")
+  for i := 0; i < len(buf); i++ { buf[i] = (i * 7 + (i >> 8)) as u8 }
+  for r := 0; r < rounds; r++ {
+    for i := 0; i < len(buf); i += 64 { compress(&s, buf[i:i + 64]) }
+  }
+  for i := 0; i < 8; i++ { print_hex(s[i] as uint, 8) }
+  print("\n")
+  return 0
+}

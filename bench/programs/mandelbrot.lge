@@ -1,0 +1,31 @@
+// mandelbrot, Computer Language Benchmarks Game. Prints a checksum of the
+// bitmap instead of the bitmap.
+fn main(args []str) int {
+  n := arg_int(args, 1, 4000)
+  sum := 0 as u32
+  for y := 0; y < n; y++ {
+    b := 0 as u32
+    ci := 2.0 * y as f64 / n as f64 - 1.0
+    for x := 0; x < n; x++ {
+      cr := 2.0 * x as f64 / n as f64 - 1.5
+      zr := 0.0
+      zi := 0.0
+      tr := 0.0
+      ti := 0.0
+      for i := 0; i < 50 && tr + ti <= 4.0; i++ {
+        zi = 2.0 * zr * zi + ci
+        zr = tr - ti + cr
+        tr = zr * zr
+        ti = zi * zi
+      }
+      b = b << 1 | (tr + ti <= 4.0) as u32
+      if x & 7 == 7 {
+        sum = sum * 31 + (b & 255)
+        b = 0
+      }
+    }
+  }
+  print_int(sum as int)
+  print("\n")
+  return 0
+}

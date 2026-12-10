@@ -1,0 +1,26 @@
+// CRC-32 with a byte-wise table, as in the appendix of RFC 1952.
+var table [256]u32
+var buf [1 << 16]u8
+
+fn update(crc u32, p []u8) u32 {
+  c := ~crc
+  for i := 0; i < p.len; i++ { c = table[(c ^ p[i] as u32) & 255] ^ c >> 8 }
+  return ~c
+}
+
+fn main(args []str) int {
+  rounds := arg_int(args, 1, 5000)
+  for n := 0; n < 256; n++ {
+    c := n as u32
+    for k := 0; k < 8; k++ {
+      if c & 1 != 0 { c = 0xedb88320 ^ c >> 1 } else { c = c >> 1 }
+    }
+    table[n] = c
+  }
+  for i := 0; i < len(buf); i++ { buf[i] = (i * 7 + (i >> 8)) as u8 }
+  crc := 0 as u32
+  for r := 0; r < rounds; r++ { crc = update(crc, buf[:]) }
+  print_hex(crc as uint, 8)
+  print("\n")
+  return 0
+}

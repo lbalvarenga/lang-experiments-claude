@@ -1,0 +1,47 @@
+// fannkuch-redux, Computer Language Benchmarks Game.
+fn main(args []str) int {
+  n := arg_int(args, 1, 11)
+  var perm [16]i32
+  var perm1 [16]i32
+  var count [16]i32
+  max_flips := 0
+  checksum := 0
+  r := n
+  perm_count := 0
+  for i := 0; i < n; i++ { perm1[i] = i as i32 }
+  for {
+    for ; r != 1; r-- { count[r - 1] = r as i32 }
+    for i := 0; i < n; i++ { perm[i] = perm1[i] }
+    flips := 0
+    for k := perm[0]; k != 0; k = perm[0] {
+      i := 0
+      for j := k as int; i < j; j-- {
+        t := perm[i]
+        perm[i] = perm[j]
+        perm[j] = t
+        i++
+      }
+      flips++
+    }
+    if flips > max_flips { max_flips = flips }
+    if perm_count & 1 != 0 { checksum -= flips } else { checksum += flips }
+    for {
+      if r == n {
+        print_int(checksum)
+        print("\nPfannkuchen(")
+        print_int(n)
+        print(") = ")
+        print_int(max_flips)
+        print("\n")
+        return 0
+      }
+      first := perm1[0]
+      for i := 0; i < r; i++ { perm1[i] = perm1[i + 1] }
+      perm1[r] = first
+      count[r]--
+      if count[r] > 0 { break }
+      r++
+    }
+    perm_count++
+  }
+}

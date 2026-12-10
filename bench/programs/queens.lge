@@ -1,0 +1,30 @@
+// Queens, from the Stanford small integer benchmarks (Hennessy and Nye),
+// generalized to any board size and counting every solution.
+var column [32]bool
+var up [64]bool
+var down [64]bool
+var size int
+
+fn place_queen(row int) int {
+  if row == size { return 1 }
+  found := 0
+  for c := 0; c < size; c++ {
+    if !column[c] && !up[row + c] && !down[row - c + size] {
+      column[c] = true
+      up[row + c] = true
+      down[row - c + size] = true
+      found += place_queen(row + 1)
+      column[c] = false
+      up[row + c] = false
+      down[row - c + size] = false
+    }
+  }
+  return found
+}
+
+fn main(args []str) int {
+  size = arg_int(args, 1, 13)
+  print_int(place_queen(0))
+  print("\n")
+  return 0
+}

@@ -1,0 +1,38 @@
+// Integer matrix multiplication, from the Stanford small integer benchmarks.
+const N = 300
+
+var a [N][N]i32
+var b [N][N]i32
+var c [N][N]i32
+
+fn inner(row int, column int) i32 {
+  sum := 0 as i32
+  for i := 0; i < N; i++ { sum += a[row][i] * b[i][column] }
+  return sum
+}
+
+fn main(args []str) int {
+  rounds := arg_int(args, 1, 80)
+  seed := 74755 as u32
+  h := 0 as u32
+  for i := 0; i < N; i++ {
+    for j := 0; j < N; j++ {
+      seed = seed * 1309 + 13849
+      a[i][j] = (seed >> 8 & 127) as i32 - 60
+      seed = seed * 1309 + 13849
+      b[i][j] = (seed >> 8 & 127) as i32 - 60
+    }
+  }
+  for r := 0; r < rounds; r++ {
+    for i := 0; i < N; i++ {
+      for j := 0; j < N; j++ { c[i][j] = inner(i, j) }
+    }
+    a[r][r] += c[r][N - 1 - r] & 15
+  }
+  for i := 0; i < N; i++ {
+    for j := 0; j < N; j++ { h = h * 31 + c[i][j] as u32 }
+  }
+  print_int(h as int)
+  print("\n")
+  return 0
+}

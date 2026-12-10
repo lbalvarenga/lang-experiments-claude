@@ -1,0 +1,46 @@
+// binary-trees, Computer Language Benchmarks Game, with arenas.
+struct Node {
+  left *Node
+  right *Node
+}
+
+fn build(a *Arena, depth int) *Node {
+  n := new(a, Node)
+  if depth > 0 {
+    n.left = build(a, depth - 1)
+    n.right = build(a, depth - 1)
+  }
+  return n
+}
+
+fn check_tree(n *Node) int {
+  if n.left == nil { return 1 }
+  return 1 + check_tree(n.left) + check_tree(n.right)
+}
+
+fn main(args []str) int {
+  max := arg_int(args, 1, 20)
+  var stretch Arena
+  var lasting Arena
+  var a Arena
+  print_int(check_tree(build(&stretch, max + 1)))
+  print("\n")
+  keep := build(&lasting, max)
+  for d := 4; d <= max; d += 4 {
+    n := 1 << (max - d + 4)
+    sum := 0
+    for i := 0; i < n; i++ {
+      sum += check_tree(build(&a, d))
+      arena_reset(&a)
+    }
+    print_int(n)
+    print(" ")
+    print_int(d)
+    print(" ")
+    print_int(sum)
+    print("\n")
+  }
+  print_int(check_tree(keep))
+  print("\n")
+  return 0
+}

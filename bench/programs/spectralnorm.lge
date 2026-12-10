@@ -1,0 +1,45 @@
+// spectral-norm, Computer Language Benchmarks Game.
+fn eval_a(i int, j int) f64 { return 1.0 / ((i + j) * (i + j + 1) / 2 + i + 1) as f64 }
+
+fn mul_av(v []f64, out []f64) {
+  for i := 0; i < v.len; i++ {
+    sum := 0.0
+    for j := 0; j < v.len; j++ { sum += eval_a(i, j) * v[j] }
+    out[i] = sum
+  }
+}
+
+fn mul_atv(v []f64, out []f64) {
+  for i := 0; i < v.len; i++ {
+    sum := 0.0
+    for j := 0; j < v.len; j++ { sum += eval_a(j, i) * v[j] }
+    out[i] = sum
+  }
+}
+
+fn mul_at_av(v []f64, out []f64, tmp []f64) {
+  mul_av(v, tmp)
+  mul_atv(tmp, out)
+}
+
+fn main(args []str) int {
+  n := arg_int(args, 1, 3500)
+  var a Arena
+  u := make(&a, f64, n)
+  v := make(&a, f64, n)
+  tmp := make(&a, f64, n)
+  for i := 0; i < n; i++ { u[i] = 1.0 }
+  for i := 0; i < 10; i++ {
+    mul_at_av(u, v, tmp)
+    mul_at_av(v, u, tmp)
+  }
+  vbv := 0.0
+  vv := 0.0
+  for i := 0; i < n; i++ {
+    vbv += u[i] * v[i]
+    vv += v[i] * v[i]
+  }
+  print_f64(sqrt(vbv / vv), 9)
+  print("\n")
+  return 0
+}

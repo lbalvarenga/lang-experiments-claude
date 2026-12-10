@@ -1,0 +1,40 @@
+// Quicksort, from the Stanford small integer benchmarks.
+fn quicksort(a []i32, l int, r int) {
+  i := l
+  j := r
+  x := a[(l + r) / 2]
+  for {
+    for a[i] < x { i++ }
+    for x < a[j] { j-- }
+    if i <= j {
+      w := a[i]
+      a[i] = a[j]
+      a[j] = w
+      i++
+      j--
+    }
+    if i > j { break }
+  }
+  if l < j { quicksort(a, l, j) }
+  if i < r { quicksort(a, i, r) }
+}
+
+fn main(args []str) int {
+  n := arg_int(args, 1, 5000000)
+  var arena Arena
+  a := make(&arena, i32, n)
+  seed := 74755 as u32
+  for i := 0; i < n; i++ {
+    seed = seed * 1309 + 13849
+    a[i] = (seed >> 4) as i32
+  }
+  quicksort(a, 0, n - 1)
+  h := 0 as u32
+  for i := 0; i < n; i++ {
+    if i > 0 && a[i - 1] > a[i] { print("not sorted\n") }
+    h = h * 31 + a[i] as u32
+  }
+  print_int(h as int)
+  print("\n")
+  return 0
+}

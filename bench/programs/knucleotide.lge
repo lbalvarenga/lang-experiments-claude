@@ -1,0 +1,49 @@
+// The hash-table core of k-nucleotide, Computer Language Benchmarks Game:
+// counts every 12-mer of a pseudorandom sequence in an open-addressing table.
+struct Entry {
+  key uint
+  count int
+}
+
+fn lookup(table []Entry, key uint) *Entry {
+  h := key * 0x9e3779b97f4a7c15
+  mask := (table.len - 1) as uint
+  for i := h >> 40 & mask; ; i = (i + 1) & mask {
+    e := &table[i]
+    if e.key == key { return e }
+    if e.key == 0 {
+      e.key = key
+      return e
+    }
+  }
+}
+
+fn main(args []str) int {
+  n := arg_int(args, 1, 40000000)
+  var a Arena
+  table := make(&a, Entry, 1 << 21)
+  seed := 42 as u32
+  kmer := 0 as uint
+  for i := 0; i < n; i++ {
+    seed = (seed * 3877 + 29573) % 139968
+    base := ((seed >> 3 ^ seed >> 9) & 3) as uint
+    kmer = (kmer << 2 | base) & 0xffffff
+    if i >= 11 { lookup(table, kmer + 1).count++ }
+  }
+  distinct := 0
+  most := 0
+  sum := 0 as uint
+  for i := 0; i < table.len; i++ {
+    if table[i].key == 0 { continue }
+    distinct++
+    if table[i].count > most { most = table[i].count }
+    sum += table[i].key * table[i].count as uint
+  }
+  print_int(distinct)
+  print(" ")
+  print_int(most)
+  print(" ")
+  put_uint(&stdout, sum)
+  print("\n")
+  return 0
+}
