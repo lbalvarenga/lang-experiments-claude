@@ -1,0 +1,153 @@
+// Every switch is checked against the same choice made with ifs, over values
+// around each label, at both ends of each range and past the extremes.
+
+var failures int
+var checked int
+
+fn agree(what str, x int, got int, want int) {
+  checked++
+  if got != want {
+    failures++
+    print(what)
+    print(" ")
+    print_int(x)
+    print(": ")
+    print_int(got)
+    print(" instead of ")
+    print_int(want)
+    print("\n")
+  }
+}
+
+fn tasks(x int) int {
+  switch x {
+  case 0: return 10
+  case 1: return 11
+  case 2, 3: return 12
+  }
+  return 13
+}
+
+fn tasks_ifs(x int) int {
+  if x == 0 { return 10 }
+  if x == 1 { return 11 }
+  if x == 2 || x == 3 { return 12 }
+  return 13
+}
+
+fn negative(x i32) int {
+  switch x {
+  case -7, -6, -5: return 1
+  case -1: return 2
+  case 0, 1: return 3
+  case 40: return 4
+  }
+  return 0
+}
+
+fn negative_ifs(x i32) int {
+  if x >= -7 && x <= -5 { return 1 }
+  if x == -1 { return 2 }
+  if x == 0 || x == 1 { return 3 }
+  if x == 40 { return 4 }
+  return 0
+}
+
+fn wide_u32(x u32) int {
+  switch x {
+  case 5: return 1
+  case 0x7fffffff, 0x80000000: return 2
+  case 0xfffffffe: return 3
+  }
+  return 0
+}
+
+fn wide_u32_ifs(x u32) int {
+  if x == 5 { return 1 }
+  if x == 0x7fffffff || x == 0x80000000 { return 2 }
+  if x == 0xfffffffe { return 3 }
+  return 0
+}
+
+fn bytes(x u8) int {
+  switch x {
+  case 0, 1, 2: return 1
+  case 128: return 2
+  case 200, 201: return 3
+  case 255: return 4
+  }
+  return 0
+}
+
+fn bytes_ifs(x u8) int {
+  if x <= 2 { return 1 }
+  if x == 128 { return 2 }
+  if x == 200 || x == 201 { return 3 }
+  if x == 255 { return 4 }
+  return 0
+}
+
+const MIN = -9223372036854775807 - 1
+const MAX = 9223372036854775807
+
+fn extremes(x int) int {
+  switch x {
+  case MIN, MIN + 1: return 1
+  case -1, 0: return 2
+  case MAX - 1, MAX: return 3
+  }
+  return 0
+}
+
+fn extremes_ifs(x int) int {
+  if x == MIN || x == MIN + 1 { return 1 }
+  if x == -1 || x == 0 { return 2 }
+  if x == MAX - 1 || x == MAX { return 3 }
+  return 0
+}
+
+fn shared(x int) int {
+  switch x {
+  case 1, 2: return 1
+  case 3, 4: return 1
+  case 9: return 2
+  }
+  return 0
+}
+
+fn shared_ifs(x int) int {
+  if x >= 1 && x <= 4 { return 1 }
+  if x == 9 { return 2 }
+  return 0
+}
+
+fn main(args []str) int {
+  for x := -10; x < 60; x++ {
+    agree("tasks", x, tasks(x), tasks_ifs(x))
+    agree("negative", x, negative(x as i32), negative_ifs(x as i32))
+    agree("shared", x, shared(x), shared_ifs(x))
+  }
+  for x := 0; x < 256; x++ { agree("bytes", x, bytes(x as u8), bytes_ifs(x as u8)) }
+  var near [10]int
+  near[0] = 0
+  near[1] = 4
+  near[2] = 5
+  near[3] = 6
+  near[4] = 0x7ffffffe
+  near[5] = 0x7fffffff
+  near[6] = 0x80000000
+  near[7] = 0x80000001
+  near[8] = 0xfffffffe
+  near[9] = 0xffffffff
+  for i := 0; i < 10; i++ { agree("wide_u32", near[i], wide_u32(near[i] as u32), wide_u32_ifs(near[i] as u32)) }
+  for d := -3; d <= 3; d++ {
+    agree("extremes", MIN + 1 + d, extremes(MIN + 1 + d), extremes_ifs(MIN + 1 + d))
+    agree("extremes", d, extremes(d), extremes_ifs(d))
+    agree("extremes", MAX - 1 + d, extremes(MAX - 1 + d), extremes_ifs(MAX - 1 + d))
+  }
+  print_int(checked)
+  print(" checked, ")
+  print_int(failures)
+  print(" wrong\n")
+  return 0
+}
