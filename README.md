@@ -37,6 +37,7 @@ instruction came from, and `-dump name` prints a function's IR.
     python3 bench/heat.py richards                            # hot lines, LGE next to GCC and Clang
     python3 bench/heat.py --vs lge --vs "lge -no-fuse" nbody  # what one flag changes
     python3 bench/heat.py --serve                             # the same as a local page
+    python3 bench/ab.py HEAD build/lgec                       # faster than the last commit?
 
 ## Layout
 

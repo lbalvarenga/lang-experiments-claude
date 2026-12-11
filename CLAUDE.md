@@ -49,6 +49,10 @@ from them.
   flags the server accepts; keep it to flags that only change code generation. Add `--serve`
   for a local page (port 8765) whose refresh button runs `make` first.
 - `bench/hot.py binary args` lists the hottest machine instructions.
+- `bench/ab.py OLD NEW [program...]` decides whether a compiler change is faster: OLD and NEW are
+  lgec binaries or git revisions, e.g. `ab.py HEAD build/lgec`. Judge changes by its verdict,
+  not by instruction counts; both towers (15% fewer instructions, 2% slower) and gemm (8% fewer,
+  no change) showed the two disagree. After `make clean`, run `git worktree prune`.
 - `lgec -stats` shows what each pass changed in each function, plus totals per pass.
 - `lgec -dump name` prints a function's IR after optimization and after selection.
 - `bench/callgrind.py` is the shared Callgrind parser. Valgrind doesn't read lgec's symbol

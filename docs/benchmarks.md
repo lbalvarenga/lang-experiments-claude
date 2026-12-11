@@ -62,6 +62,22 @@ ones.
 Every report ends with how often processes were preempted and how steady a calibration loop
 was.
 
+## Did a change make it faster?
+
+`bench/ab.py OLD NEW` compares two builds of lgec, each a binary or a git revision, as in
+`ab.py HEAD build/lgec` for the working tree against the last commit. Revisions are built in
+worktrees under `build/ab/`. Programs that compile to the same binary aren't timed.
+
+A single interval isn't enough to decide. It only sees the noise within one run, and on this
+VM `richards` once came out 3.6% slower with an interval clear of 1.00, when the only code that
+had changed was in `put_str`. So `ab.py` repeats the whole comparison and calls a program faster
+or slower only when every repeat agrees.
+
+Fewer instructions often don't mean less time. Removing tail calls cut 15% of the instructions
+in `towers` and made it 2% slower; removing a move and a branch from `gemm`'s inner loop cut 8%
+and changed nothing, because that loop waits on its loads and stores. `--instr` shows the count
+next to the time, but only the time decides.
+
 ## Finding where the time goes
 
 The compilers inline nearly every benchmark into `main`, so a profile by function says
