@@ -171,6 +171,7 @@ fn emit_switch(b *Block, next *Block) {
 }
 
 fn emit_terminator(b *Block, next *Block, copies int) {
+  if b.src != nil { emit_src = b.src }
   switch b.kind {
   case B_JUMP:
     emit_moves(b)

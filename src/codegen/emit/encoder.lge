@@ -8,6 +8,7 @@ var code []u32
 var ncode int
 
 fn put(w int) {
+  if opt_lines.len > 0 && emit_src != lines_src { note_line() }
   if ncode == code.len {
     bigger := make(&ga, u32, code.len * 2 + (1 << 14))
     mem_copy(bigger.ptr as *u8, code.ptr as *u8, ncode * 4)

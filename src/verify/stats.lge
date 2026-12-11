@@ -1,0 +1,102 @@
+// For -stats: what each pass changed in each function, and over the program.
+// A row is printed when a pass changes a count. Phis, parameters, slots and
+// copies aren't counted as values, since they don't become instructions.
+
+enum { ST_VALUES, ST_BLOCKS, ST_MEMORY, ST_CALLS, ST_N }
+
+struct PassTotal {
+  name str
+  runs int
+  changed int
+  delta [4]int
+}
+
+var pass_totals [64]PassTotal
+var npass_totals int
+
+fn stat_names() str { return "values blocks memory calls " }
+
+fn pad(s str, width int) {
+  print(s)
+  for i := s.len; i < width; i++ { print(" ") }
+}
+
+fn pass_total(pass str) *PassTotal {
+  for i := 0; i < npass_totals; i++ {
+    if str_eq(pass_totals[i].name, pass) { return &pass_totals[i] }
+  }
+  if npass_totals == len(pass_totals) { die("-stats: too many passes") }
+  t := &pass_totals[npass_totals]
+  npass_totals++
+  t.name = pass
+  return t
+}
+
+fn print_counts(now []int, delta []int) {
+  for k := 0; k < ST_N; k++ {
+    print("  ")
+    print(nth_word(stat_names(), k))
+    print(" ")
+    print_int(now[k])
+    if delta[k] != 0 {
+      print(" (")
+      if delta[k] > 0 { print("+") }
+      print_int(delta[k])
+      print(")")
+    }
+  }
+  print("\n")
+}
+
+fn note_stats(f *Func, pass str) {
+  var now [4]int
+  var delta [4]int
+  now[ST_BLOCKS] = f.blocks.n
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next {
+      if v.op == O_PHI || v.op == O_PARAM || v.op == O_SLOT || v.op == O_COPY { continue }
+      now[ST_VALUES]++
+      if v.op == O_LOAD || v.op == O_STORE { now[ST_MEMORY]++ }
+      if v.op == O_CALL { now[ST_CALLS]++ }
+    }
+  }
+  // Every function has a block, so no blocks means no pass has been seen yet.
+  first := f.stats[ST_BLOCKS] == 0
+  changed := false
+  for k := 0; k < ST_N; k++ {
+    if !first { delta[k] = now[k] - f.stats[k] }
+    if delta[k] != 0 { changed = true }
+    f.stats[k] = now[k]
+  }
+  t := pass_total(pass)
+  t.runs++
+  if changed { t.changed++ }
+  for k := 0; k < ST_N; k++ { t.delta[k] += delta[k] }
+  if !first && !changed { return }
+  pad(f.name.s, 24)
+  print(" ")
+  pad(pass, 20)
+  print_counts(now[0:4], delta[0:4])
+}
+
+fn print_pass_totals() {
+  print("\n== passes, summed over functions: runs, runs that changed something, net change\n")
+  for i := 0; i < npass_totals; i++ {
+    t := &pass_totals[i]
+    pad(t.name, 20)
+    print("  ")
+    print_int(t.runs)
+    print(" runs, ")
+    print_int(t.changed)
+    print(" changed")
+    for k := 0; k < ST_N; k++ {
+      if t.delta[k] == 0 { continue }
+      print("  ")
+      print(nth_word(stat_names(), k))
+      print(" ")
+      if t.delta[k] > 0 { print("+") }
+      print_int(t.delta[k])
+    }
+    print("\n")
+  }
+}

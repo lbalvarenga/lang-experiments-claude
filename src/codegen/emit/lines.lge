@@ -1,0 +1,35 @@
+// For -lines: a text file with a row "address file line" wherever the source
+// of the code being emitted changes. Unknown sources are written as "- 0".
+
+var lines Out
+var emit_src *Token
+var lines_src *Token
+
+fn open_lines() {
+  lines.fd = syscall(SYS_OPENAT, AT_FDCWD, opt_lines.ptr as int, 0x241, 420, 0, 0)
+  if lines.fd < 0 {
+    put_str(&stderr, opt_lines)
+    die(": cannot write")
+  }
+}
+
+fn note_line() {
+  last := lines_src
+  lines_src = emit_src
+  if last != nil && emit_src != nil && last.line == emit_src.line && last.file.ptr == emit_src.file.ptr { return }
+  put_hex(&lines, (TEXT_BASE + PAGE + ncode * 4) as uint, 8)
+  if emit_src == nil {
+    put_str(&lines, " - 0\n")
+    return
+  }
+  put_byte(&lines, ' ')
+  put_str(&lines, emit_src.file)
+  put_byte(&lines, ' ')
+  put_int(&lines, emit_src.line)
+  put_byte(&lines, '\n')
+}
+
+fn close_lines() {
+  flush(&lines)
+  syscall(SYS_CLOSE, lines.fd, 0, 0, 0, 0, 0)
+}

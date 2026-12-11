@@ -129,6 +129,7 @@ fn emit_select(v *Value) {
 }
 
 fn emit_value(v *Value) {
+  if v.src != nil { emit_src = v.src }
   int_temp = 16
   fp_temp = 32 + 29
   if v.type == MQ && v.op != O_PHI && v.op != O_LOAD && v.op != O_MOVE {

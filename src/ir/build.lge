@@ -36,8 +36,13 @@ fn add_edge(from *Block, to *Block) {
   push_block(&to.preds, from)
 }
 
+// Set while lowering. Values made later by passes take the source of their
+// neighbours when they're inserted.
+var src_tok *Token
+
 fn new_value(op int, type int, nargs int) *Value {
   v := new(&ga, Value)
+  v.src = src_tok
   v.op = op
   v.type = type
   v.id = F.nvalues
@@ -83,6 +88,7 @@ fn fconst_value(bits int) *Value {
 }
 
 fn append(b *Block, v *Value) *Value {
+  if v.src == nil && b.last != nil { v.src = b.last.src }
   v.block = b
   v.prev = b.last
   v.next = nil
@@ -97,6 +103,7 @@ fn prepend(b *Block, v *Value) *Value {
 }
 
 fn insert_before(at *Value, v *Value) *Value {
+  if v.src == nil { v.src = at.src }
   b := at.block
   v.block = b
   v.next = at
@@ -135,5 +142,6 @@ fn clone_value(v *Value) *Value {
   c.alias = v.alias
   c.root = v.root
   c.func = v.func
+  c.src = v.src
   return c
 }

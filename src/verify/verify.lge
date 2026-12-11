@@ -33,6 +33,7 @@ fn broken(b *Block, v *Value, what str) {
 }
 
 fn verify_func(f *Func, pass str, stage int) {
+  if opt_stats { note_stats(f, pass) }
   if !opt_verify { return }
   saved := F
   F = f

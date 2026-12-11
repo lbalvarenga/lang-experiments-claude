@@ -4,11 +4,13 @@ var break_to *Block
 var continue_to *Block
 
 fn jump(to *Block) {
+  B.src = src_tok
   B.kind = B_JUMP
   add_edge(B, to)
 }
 
 fn branch(c *Value, yes *Block, no *Block) {
+  B.src = src_tok
   B.kind = B_BRANCH
   B.ctl = make(&ga, *Value, 1)
   B.ctl[0] = c
@@ -17,6 +19,7 @@ fn branch(c *Value, yes *Block, no *Block) {
 }
 
 fn condition(n *Node, yes *Block, no *Block) {
+  src_tok = n.tok
   if n.kind == N_LOGIC {
     next := new_block()
     if n.op == T_ANDAND { condition(n.a, next, no) } else { condition(n.a, yes, next) }
@@ -114,6 +117,7 @@ fn lower_assign(n *Node) {
 }
 
 fn lower_statement(n *Node) {
+  src_tok = n.tok
   switch n.kind {
   case N_BLOCK: lower_block(n)
   case N_IF: lower_if(n)
@@ -149,6 +153,7 @@ fn lower_statement(n *Node) {
     } else if F.ret.kind != TY_VOID {
       fatal(n.tok, "missing return value", "")
     }
+    B.src = src_tok
     B.kind = B_RET
     B = new_block()
   case N_BREAK, N_CONTINUE:

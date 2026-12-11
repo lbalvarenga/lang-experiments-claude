@@ -52,6 +52,7 @@ fn merge_successor(b *Block) bool {
   s.first = nil
   s.last = nil
   b.kind = s.kind
+  b.src = s.src
   b.ctl = s.ctl
   b.cond = s.cond
   b.wide = s.wide

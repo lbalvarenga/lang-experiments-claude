@@ -4,4 +4,6 @@ var opt_check bool
 var opt_no_fuse bool
 var opt_few_regs bool
 var opt_verify bool
+var opt_stats bool
 var opt_dump str
+var opt_lines str

@@ -192,6 +192,7 @@ fn copy_for_pred(f *Func, b *Block, i int) {
     if body.at[k].op == O_PHI { after_phis(b, save) } else { append(b, save) }
   }
   d.kind = b.kind
+  d.src = b.src
   d.imm = b.imm
   d.table = b.table
   d.ctl = make(&ga, *Value, b.ctl.len)

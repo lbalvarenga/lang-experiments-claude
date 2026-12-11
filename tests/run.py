@@ -71,14 +71,21 @@ for test in sorted((ROOT / "tests").glob("*.lge")):
             got = run(exe)
             check(f"{test.name} {flags}", got.returncode == 0 and got.stdout == want, "wrong output")
 
-# Verifying must not change what comes out.
+# Verifying, statistics and the line table must not change what comes out.
+lines = OUT / "t.lines"
 for program in [*sorted((ROOT / "bench/programs").glob("*.lge")), *sorted((ROOT / "tests").glob("*.lge"))]:
     outputs = []
-    for flags in ([], ["-verify"]):
+    for flags in ([], ["-verify"], ["-lines", lines], ["-stats"]):
         built = run(LGEC, *flags, "-o", exe, *LIB, program)
         check(f"{program.name} {flags}", built.returncode == 0, built.stderr)
         outputs.append(exe.read_bytes())
     check(program.name, outputs[0] == outputs[1], "-verify changes the output")
+    check(program.name, outputs[0] == outputs[2], "-lines changes the output")
+    check(program.name, outputs[0] == outputs[3], "-stats changes the output")
+    rows = [r.split(" ") for r in lines.read_text().splitlines()]
+    addrs = [int(r[0], 16) for r in rows]
+    check(f"{program.name} -lines", addrs == sorted(set(addrs)) and any(r[1] == str(program) for r in rows),
+          "addresses out of order, or the program's own lines are missing")
 
 for text, message in ERRORS:
     src.write_text(text)

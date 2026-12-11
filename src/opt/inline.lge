@@ -40,6 +40,7 @@ fn split_after(v *Value) *Block {
   b := v.block
   rest := new_block()
   rest.kind = b.kind
+  rest.src = b.src
   rest.ctl = b.ctl
   rest.imm = b.imm
   rest.table = b.table
@@ -176,6 +177,7 @@ fn copy_func(f *Func) *Func {
 
 fn copy_exit(s *Block, d *Block) {
   d.kind = s.kind
+  d.src = s.src
   d.imm = s.imm
   d.table = s.table
   d.ctl = make(&ga, *Value, s.ctl.len)

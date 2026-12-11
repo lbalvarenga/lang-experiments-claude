@@ -69,6 +69,21 @@ purpose and expects the right one to be blamed.
 
 A new pass needs a `verify(f, "name")` after it in `pipeline.lge`.
 
+## Inspection
+
+`lgec -stats` hooks into the same `verify()` calls. Whenever a pass changes how many
+instructions, blocks, loads and stores or calls a function has, it prints a row, and at the
+end it sums each pass over the program. Phis, parameters, slots and copies aren't counted.
+
+`lgec -lines file` writes `address file line` wherever the source of the code changes.
+Lowering stamps every value, and every block's terminator, with the statement or condition
+it came from. A value made later by a pass takes the source of its neighbour when it's
+inserted, and clones and merged blocks keep theirs, so hoisted and inlined code stays
+attributed to where it was written. `bench/heat.py` reads the file.
+
+Neither flag may change the program. `tests/run.py` compares the output with and without
+them on every benchmark.
+
 ## Choices worth knowing
 
 - **Loops are rotated during lowering.** The condition is lowered twice, before the loop and

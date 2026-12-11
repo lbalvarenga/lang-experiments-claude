@@ -1,7 +1,7 @@
 // Command line and overall flow.
 
 fn usage() {
-  die("usage: lgec [-check] [-no-fuse] [-few-regs] [-verify] [-dump function] -o output file.lge...")
+  die("usage: lgec [-check] [-no-fuse] [-few-regs] [-verify] [-stats] [-dump function] [-lines file] -o output file.lge...")
 }
 
 fn main(args []str) int {
@@ -17,12 +17,20 @@ fn main(args []str) int {
       opt_few_regs = true
     } else if str_eq(a, "-verify") {
       opt_verify = true
+    } else if str_eq(a, "-stats") {
+      opt_stats = true
     } else if str_eq(a, "-no-fuse") {
       opt_no_fuse = true
-    } else if str_eq(a, "-o") || str_eq(a, "-dump") {
+    } else if str_eq(a, "-o") || str_eq(a, "-dump") || str_eq(a, "-lines") {
       i++
       if i == args.len { usage() }
-      if str_eq(a, "-o") { output = args[i] } else { opt_dump = args[i] }
+      if str_eq(a, "-o") {
+        output = args[i]
+      } else if str_eq(a, "-dump") {
+        opt_dump = args[i]
+      } else {
+        opt_lines = args[i]
+      }
     } else {
       lex_file(a)
       files++
@@ -33,6 +41,8 @@ fn main(args []str) int {
 
   declare_program(parse_program())
   for f := funcs; f != nil; f = f.next { lower_func(f) }
+  src_tok = nil
+  if opt_lines.len > 0 { open_lines() }
 
   start := runtime("rt_start")
   put(0x910003e0)
@@ -42,5 +52,7 @@ fn main(args []str) int {
   code[1] = (0x94000000 | start.code - 1) as u32
   patch_calls()
   write_program(output)
+  if opt_lines.len > 0 { close_lines() }
+  if opt_stats { print_pass_totals() }
   return 0
 }

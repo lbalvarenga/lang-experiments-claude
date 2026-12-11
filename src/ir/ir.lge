@@ -68,6 +68,7 @@ struct Value {
   web *Web
   off int    // O_SLOT: place in the frame
   pos int
+  src *Token  // the statement or condition it came from, for -lines
 }
 
 enum { B_JUMP, B_BRANCH, B_SWITCH, B_RET, B_TRAP }
@@ -88,6 +89,7 @@ struct Block {
   wide2 bool
   imm2 int
   table []int    // B_SWITCH: successor index for ctl[0] - imm
+  src *Token      // of the terminator, for -lines
   succs Blocks
   preds Blocks
   first *Value
@@ -164,6 +166,7 @@ struct Func {
   clobbers int
   code int
   code_end int
+  stats [4]int   // -stats: the counts after the last pass
   next *Func
 }
 

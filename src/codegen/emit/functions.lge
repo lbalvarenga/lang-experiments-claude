@@ -26,6 +26,8 @@ fn emit_func(f *Func, used_saved int) {
   pair_ok = 0
 
   for ncode & 3 != 0 { put(0xd503201f) }
+  emit_src = nil
+  if f.node != nil { emit_src = f.node.tok }
   f.code = ncode
   frame_at = frame_block(f)
   if frame_at == f.entry { emit_prologue() }

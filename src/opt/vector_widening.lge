@@ -200,6 +200,7 @@ fn widen_loop(f *Func) {
       continue
     }
     d.kind = b.kind
+    d.src = b.src
     if b.ctl.len > 0 {
       d.ctl = make(&ga, *Value, 1)
       d.ctl[0] = scalar_copy(b.ctl[0])

@@ -54,6 +54,7 @@ fn select_label(v *Value, labels []Label, otherwise *Block) {
   low := labels[0].value
   range := labels[n - 1].value - low + 1
   if n >= 5 && range > 0 && range <= n * 3 + 8 {
+    B.src = src_tok
     B.kind = B_SWITCH
     B.ctl = make(&ga, *Value, 1)
     B.ctl[0] = v
