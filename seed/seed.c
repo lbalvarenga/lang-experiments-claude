@@ -526,6 +526,15 @@ static Val builtin_or_call(Tok *name) {
     emit(0xD4200000);
     return rv(&t_void);
   }
+  if (tok_is(name, "dc_zva")) {
+    pop(0);
+    emit(0xD50B7420);
+    return rv(&t_void);
+  }
+  if (tok_is(name, "dczid")) {
+    emit(0xD53B00E0);
+    return rv(&t_u64);
+  }
   if (tok_is(name, "clz") || tok_is(name, "ctz")) {
     pop(0);
     if (tok_is(name, "ctz")) emit(0xDAC00000);

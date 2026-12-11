@@ -150,6 +150,10 @@ fn emit_value(v *Value) {
   case O_CALL, O_SYSCALL:
     emit_call(v)
     return
+  case O_DCZVA:
+    put(0xd50b7420 | use(v.args[0]))
+    return
+  case O_DCZID: put(0xd53b00e0 | def(v))
   case O_CONST, O_FCONST:
     w := web_of(v)
     if w.reg >= 0 { rematerialize(w.reg, v) } else if w.remat == nil {

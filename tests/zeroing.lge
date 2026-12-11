@@ -1,0 +1,37 @@
+// mem_zero over every alignment and over lengths on both sides of where it
+// starts zeroing whole cache lines, checking the bytes around the range too.
+
+fn main(args []str) int {
+  var a Arena
+  buf := make(&a, u8, 4096)
+  wrong := 0
+  checked := 0
+  var lengths [9]int
+  lengths[0] = 0
+  lengths[1] = 1
+  lengths[2] = 63
+  lengths[3] = 255
+  lengths[4] = 256
+  lengths[5] = 257
+  lengths[6] = 1000
+  lengths[7] = 2048
+  lengths[8] = 3001
+  for off := 0; off < 130; off++ {
+    for k := 0; k < len(lengths); k++ {
+      n := lengths[k]
+      for i := 0; i < buf.len; i++ { buf[i] = 255 }
+      mem_zero(&buf[off], n)
+      for i := 0; i < buf.len; i++ {
+        want := 255 as u8
+        if i >= off && i < off + n { want = 0 }
+        if buf[i] != want { wrong++ }
+      }
+      checked++
+    }
+  }
+  print_int(checked)
+  print(" ranges, ")
+  print_int(wrong)
+  print(" wrong bytes\n")
+  return 0
+}

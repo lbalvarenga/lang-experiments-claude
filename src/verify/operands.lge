@@ -252,6 +252,13 @@ fn verify_types(v *Value) {
   case O_SYSCALL:
     want_args(v, 7, 7)
     want_all(v, MX)
+  case O_DCZVA:
+    want_args(v, 1, 1)
+    want_all(v, MX)
+    want_result(v, v.type == MV)
+  case O_DCZID:
+    want_args(v, 0, 0)
+    want_result(v, v.type == MX)
   case O_CONST, O_FCONST, O_PARAM, O_SLOT: want_args(v, 0, 0)
   case O_RES2: want_result(v, v.type == MX && resolve(v.args[0]).func.ret.kind == TY_SLICE)
   default: broken(v.block, v, "no such operation")

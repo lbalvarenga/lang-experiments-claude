@@ -75,7 +75,7 @@ fn find_bound(l *Loop) bool {
       if !in_loop(b.succs.at[j], l) && b != W.latch { return false }
     }
     for v := b.first; v != nil; v = v.next {
-      if v.op == O_CALL || v.op == O_SYSCALL { return false }
+      if writes_anywhere(v) { return false }
     }
   }
   b := W.latch

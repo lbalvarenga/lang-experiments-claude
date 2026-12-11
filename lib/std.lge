@@ -71,6 +71,22 @@ fn arena_free(a *Arena) {
 }
 
 fn mem_zero(p *u8, n int) {
+  // dc zva clears a whole aligned block, a cache line, without reading it
+  // first. Up to the first block boundary, and after the last, words do.
+  // The block size is read here rather than kept in a global, since a global
+  // in std.lge would move every program's own globals.
+  id := 16 as uint
+  if n >= 1024 { id = dczid() }
+  block := (4 << (id & 15)) as int
+  if id & 16 == 0 && n >= 4 * block {
+    head := -(p as int) & (block - 1)
+    for i := 0; i < head; i++ { p[i] = 0 }
+    start := p as int + head
+    end := start + (n - head) & -block
+    for at := start; at < end; at += block { dc_zva(at as *u8) }
+    n = p as int + n - end
+    p = end as *u8
+  }
   w := p as *u64
   words := n >> 3
   for i := 0; i < words; i++ { w[i] = 0 }

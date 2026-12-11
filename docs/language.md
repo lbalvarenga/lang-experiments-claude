@@ -80,6 +80,8 @@ There is no garbage collector and no `free`. Memory comes from arenas (`lib/std.
 | `mulhi(a, b)` | High half of a `u64` product |
 | `trap()` | Abort. Doesn't return |
 | `syscall(n, a, b, c, d, e, f)` | Raw Linux system call |
+| `dczid()` | `DCZID_EL0`: the size of what `dc_zva` zeroes, and whether it's allowed |
+| `dc_zva(p)` | Zero the aligned block that contains `p` (`dc zva`) |
 
 ## Programs
 

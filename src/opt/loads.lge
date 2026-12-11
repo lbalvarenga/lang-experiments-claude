@@ -208,7 +208,7 @@ fn merge_loads(f *Func) {
     if b.preds.n < 2 { continue }
     for v := b.first; v != nil; {
       next := v.next
-      if v.op == O_CALL || v.op == O_SYSCALL { break }
+      if writes_anywhere(v) { break }
       if v.op == O_LOAD {
         new_phis.n = 0
         merge_load(v)

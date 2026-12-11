@@ -12,9 +12,11 @@ fn commutes(op int) bool {
 }
 
 // Writes memory, or otherwise has to stay where it is.
-fn has_effect(v *Value) bool {
-  return v.op == O_STORE || v.op == O_CALL || v.op == O_SYSCALL
-}
+fn has_effect(v *Value) bool { return v.op == O_STORE || writes_anywhere(v) }
+
+// Writes memory that alias analysis doesn't follow. dc zva has an address,
+// but it zeroes a whole block around it.
+fn writes_anywhere(v *Value) bool { return v.op == O_CALL || v.op == O_SYSCALL || v.op == O_DCZVA }
 
 fn address_arg(v *Value) int {
   if v.op == O_STORE { return 1 }

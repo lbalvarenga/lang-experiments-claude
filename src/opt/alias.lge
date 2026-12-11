@@ -70,7 +70,7 @@ fn distinct_objects(a *Value, b *Value) bool {
 // Whether running w can change what the load or store v accesses.
 fn clobbers(w *Value, v *Value) bool {
   if w.op == O_STORE { return may_alias(w, v) }
-  if w.op != O_CALL && w.op != O_SYSCALL { return false }
+  if !writes_anywhere(w) { return false }
   s := slot_of(v.args[address_arg(v)])
   return s == nil || s.mark != 0
 }

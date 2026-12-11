@@ -1,7 +1,7 @@
 // Function calls, builtins, new and make.
 
 enum {
-  BI_LEN = 1, BI_SQRT, BI_FABS, BI_BITS, BI_FROM_BITS, BI_CLZ, BI_CTZ, BI_MULHI, BI_TRAP, BI_SYSCALL
+  BI_LEN = 1, BI_SQRT, BI_FABS, BI_BITS, BI_FROM_BITS, BI_CLZ, BI_CTZ, BI_MULHI, BI_TRAP, BI_SYSCALL, BI_DCZVA, BI_DCZID
 }
 
 fn lower_new(n *Node) {
@@ -28,7 +28,7 @@ fn lower_builtin(n *Node, which int) {
   for a := n.list; a != nil; a = a.next { count++ }
   want := 1
   switch which {
-  case BI_TRAP: want = 0
+  case BI_TRAP, BI_DCZID: want = 0
   case BI_MULHI: want = 2
   case BI_SYSCALL: want = 7
   }
@@ -79,6 +79,13 @@ fn lower_builtin(n *Node, which int) {
     n.type = ty_void
     B.kind = B_TRAP
     B = new_block()
+  case BI_DCZVA:
+    if a.type.kind != TY_PTR { fatal(a.tok, "dc_zva needs a pointer", "") }
+    n.type = ty_void
+    emit(value1(O_DCZVA, MV, a.v))
+  case BI_DCZID:
+    n.type = ty_uint
+    n.v = emit(new_value(O_DCZID, MX, 0))
   case BI_SYSCALL:
     n.type = ty_int
     v := new_value(O_SYSCALL, MX, 7)
@@ -103,6 +110,8 @@ fn builtin(name str) int {
   if str_eq(name, "mulhi") { return BI_MULHI }
   if str_eq(name, "trap") { return BI_TRAP }
   if str_eq(name, "syscall") { return BI_SYSCALL }
+  if str_eq(name, "dc_zva") { return BI_DCZVA }
+  if str_eq(name, "dczid") { return BI_DCZID }
   return 0
 }
 

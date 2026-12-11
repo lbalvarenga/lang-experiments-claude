@@ -19,7 +19,7 @@ enum {
   // Introduced by instruction selection.
   O_MADD, O_MSUB, O_BIC, O_ORN, O_UBFX, O_FMADD, O_FMSUB, O_FNMSUB, O_CSEL, O_MOVE,
   O_VDUP, O_VSUM,
-  O_LOAD, O_STORE, O_CALL, O_RES2, O_SYSCALL
+  O_LOAD, O_STORE, O_CALL, O_RES2, O_SYSCALL, O_DCZVA, O_DCZID
 }
 
 // AArch64 condition codes. Flipping the low bit negates.

@@ -17,7 +17,7 @@ fn op_name(op int) str {
   case 0: return nth_word("copy const fconst param phi slot add sub mul sdiv udiv srem urem and or xor shl shr sar ror mulhu mulhs ", op % 22)
   case 1: return nth_word("neg not clz rbit sext zext32 trunc icmp fcmp select fadd fsub fmul fdiv fneg fabs fsqrt itof utof ftoi ftou fbits ", op % 22)
   }
-  return nth_word("bitsf madd msub bic orn ubfx fmadd fmsub fnmsub csel move vdup vsum load store call res2 syscall ", op % 22)
+  return nth_word("bitsf madd msub bic orn ubfx fmadd fmsub fnmsub csel move vdup vsum load store call res2 syscall dc_zva dczid ", op % 22)
 }
 
 fn dump_ref(v *Value) {
