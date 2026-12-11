@@ -1,0 +1,26 @@
+{
+  "name": "lge",
+  "displayName": "LanguageExperiment",
+  "description": "Syntax highlighting for LanguageExperiment (.lge)",
+  "version": "0.1.0",
+  "publisher": "lang-experiments",
+  "private": true,
+  "engines": { "vscode": "^1.70.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "lge",
+        "aliases": ["LanguageExperiment", "lge"],
+        "extensions": [".lge"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      { "language": "lge", "scopeName": "source.lge", "path": "./syntaxes/lge.tmLanguage.json" }
+    ],
+    "configurationDefaults": {
+      "[lge]": { "editor.tabSize": 2, "editor.insertSpaces": true, "editor.detectIndentation": false }
+    }
+  }
+}

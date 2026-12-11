@@ -40,4 +40,5 @@ Needs an AArch64 Linux machine with GCC, make and Python 3. The benchmarks also 
 | `src/` | The compiler, in LGE |
 | `lib/` | Arenas, output, files and program startup |
 | `tests/` | Test runner, fuzzer and test-case reducer |
+| `editors/` | [VS Code extension](editors/vscode/README.md) |
 | `bench/` | Benchmark programs in C and LGE, and the harness |

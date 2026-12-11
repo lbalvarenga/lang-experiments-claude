@@ -1,0 +1,314 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "LanguageExperiment",
+  "scopeName": "source.lge",
+  "fileTypes": [
+    "lge"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#casts"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#fields"
+    },
+    {
+      "include": "#calls"
+    },
+    {
+      "include": "#constants"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#punctuation"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.lge"
+        }
+      ]
+    },
+    "escapes": {
+      "patterns": [
+        {
+          "match": "\\\\(?:[ntr0\\\\'\\\"]|x[0-9A-Fa-f]{2})",
+          "name": "constant.character.escape.lge"
+        },
+        {
+          "match": "\\\\.",
+          "name": "invalid.illegal.escape.lge"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.lge",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            {
+              "include": "#escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.lge",
+          "begin": "'",
+          "end": "'|$",
+          "patterns": [
+            {
+              "include": "#escapes"
+            }
+          ]
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_]\\w*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.function.lge"
+            },
+            "2": {
+              "name": "entity.name.function.lge"
+            }
+          }
+        },
+        {
+          "match": "\\b(struct)\\s+([A-Za-z_]\\w*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.struct.lge"
+            },
+            "2": {
+              "name": "entity.name.type.struct.lge"
+            }
+          }
+        },
+        {
+          "match": "\\b(const)\\s+([A-Za-z_]\\w*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.lge"
+            },
+            "2": {
+              "name": "variable.other.constant.lge"
+            }
+          }
+        },
+        {
+          "match": "\\b(var)\\s+([A-Za-z_]\\w*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.lge"
+            },
+            "2": {
+              "name": "variable.other.lge"
+            }
+          }
+        },
+        {
+          "match": "\\b([A-Za-z_]\\w*)\\s*(:=)",
+          "captures": {
+            "1": {
+              "name": "variable.other.lge"
+            },
+            "2": {
+              "name": "keyword.operator.assignment.lge"
+            }
+          }
+        }
+      ]
+    },
+    "casts": {
+      "patterns": [
+        {
+          "match": "\\b(as)\\s+((?:\\*|\\[\\])*[A-Za-z_]\\w*)",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.cast.lge"
+            },
+            "2": {
+              "patterns": [
+                {
+                  "match": "\\b(?:bool|str|int|uint|f64|[iu](?:8|16|32|64))\\b",
+                  "name": "support.type.lge"
+                },
+                {
+                  "match": "\\b[A-Za-z_]\\w*\\b",
+                  "name": "entity.name.type.lge"
+                },
+                {
+                  "match": "\\*",
+                  "name": "keyword.operator.lge"
+                },
+                {
+                  "match": "[\\[\\]]",
+                  "name": "punctuation.section.brackets.lge"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0x[0-9A-Fa-f_]+\\b",
+          "name": "constant.numeric.hex.lge"
+        },
+        {
+          "match": "\\b0b[01_]+\\b",
+          "name": "constant.numeric.binary.lge"
+        },
+        {
+          "match": "\\b\\d[\\d_]*(?:\\.\\d+(?:[eE][+-]?\\d+)?|[eE][+-]?\\d+)\\b",
+          "name": "constant.numeric.float.lge"
+        },
+        {
+          "match": "\\b\\d[\\d_]*\\b",
+          "name": "constant.numeric.integer.lge"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "match": "(?<!\\.)\\b(?:if|else|for|switch|case|default|return|break|continue)\\b",
+          "name": "keyword.control.lge"
+        },
+        {
+          "match": "(?<!\\.)\\b(?:fn|struct|enum|const|var)\\b",
+          "name": "keyword.declaration.lge"
+        },
+        {
+          "match": "(?<!\\.)\\bas\\b",
+          "name": "keyword.operator.cast.lge"
+        },
+        {
+          "match": "(?<!\\.)\\b(?:true|false|nil)\\b",
+          "name": "constant.language.lge"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "match": "(?<!\\.)\\b(?:bool|str|int|uint|f64|[iu](?:8|16|32|64))\\b",
+          "name": "support.type.lge"
+        },
+        {
+          "match": "(?<!\\.)\\b[A-Z]\\w*[a-z]\\w*\\b(?!\\s*\\()",
+          "name": "entity.name.type.lge"
+        }
+      ]
+    },
+    "fields": {
+      "patterns": [
+        {
+          "match": "(\\.)([A-Za-z_]\\w*)",
+          "captures": {
+            "1": {
+              "name": "punctuation.accessor.lge"
+            },
+            "2": {
+              "name": "variable.other.property.lge"
+            }
+          }
+        }
+      ]
+    },
+    "calls": {
+      "patterns": [
+        {
+          "match": "\\b(?:new|make|sizeof|len|sqrt|fabs|bits|from_bits|clz|ctz|mulhi|trap|syscall)\\b(?=\\()",
+          "name": "support.function.builtin.lge"
+        },
+        {
+          "match": "\\b[A-Za-z_]\\w*(?=\\()",
+          "name": "entity.name.function.call.lge"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "match": "\\b[A-Z][A-Z0-9_]*\\b",
+          "name": "variable.other.constant.lge"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "match": ":=|(?:<<|>>|[-+*/%&|^])=",
+          "name": "keyword.operator.assignment.lge"
+        },
+        {
+          "match": "==|!=|<=|>=",
+          "name": "keyword.operator.comparison.lge"
+        },
+        {
+          "match": "&&|\\|\\||!",
+          "name": "keyword.operator.logical.lge"
+        },
+        {
+          "match": "\\+\\+|--",
+          "name": "keyword.operator.increment.lge"
+        },
+        {
+          "match": "<<|>>|[&|^~]",
+          "name": "keyword.operator.bitwise.lge"
+        },
+        {
+          "match": "[<>]",
+          "name": "keyword.operator.comparison.lge"
+        },
+        {
+          "match": "=",
+          "name": "keyword.operator.assignment.lge"
+        },
+        {
+          "match": "[-+*/%]",
+          "name": "keyword.operator.arithmetic.lge"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "match": "[,;:]",
+          "name": "punctuation.separator.lge"
+        }
+      ]
+    }
+  }
+}

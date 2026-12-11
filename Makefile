@@ -29,7 +29,11 @@ test: build/lgec
 bench: build/lgec
 	python3 bench/run.py --markdown bench/results.md
 
+vscode:
+	@mkdir -p build
+	python3 editors/vscode/package.py build/lge.vsix
+
 clean:
 	rm -rf build
 
-.PHONY: all test bench clean
+.PHONY: all test bench vscode clean
