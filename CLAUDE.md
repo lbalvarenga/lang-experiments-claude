@@ -56,6 +56,9 @@ from them.
   lgec binaries or git revisions, e.g. `ab.py HEAD build/lgec`. Judge changes by its verdict,
   not by instruction counts; both towers (15% fewer instructions, 2% slower) and gemm (8% fewer,
   no change) showed the two disagree. After `make clean`, run `git worktree prune`.
+- `bench/selfhost.py` times lgec compiling itself (about 0.11 s), the one large program to track.
+  Its comparison with GCC and Clang goes through seed.c and is only indicative; see
+  docs/benchmarks.md.
 - `lgec -stats` shows what each pass changed in each function, plus totals per pass.
 - `lgec -dump name` prints a function's IR after optimization and after selection.
 - `bench/callgrind.py` is the shared Callgrind parser. Valgrind doesn't read lgec's symbol

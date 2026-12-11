@@ -78,6 +78,18 @@ in `towers` and made it 2% slower; removing a move and a branch from `gemm`'s in
 and changed nothing, because that loop waits on its loads and stores. `--instr` shows the count
 next to the time, but only the time decides.
 
+## The compiler as a benchmark
+
+The programs above are small. `bench/selfhost.py` times the biggest program there is: lgec
+compiling itself, about 10,000 lines, in 0.11 s of CPU time. lgec built by itself runs 4.8 times
+faster than lgec built by the seed, with the same output.
+
+lgec isn't written in C, so GCC and Clang can't build it. As a rough point of comparison, the
+script builds `seed/seed.c` with both, at `-O0` and optimized, and reports each optimizer's gain
+over its own unoptimized build. These gains don't rank the optimizers: the seed's code executes
+8.5 times the instructions of lgec's own, while `gcc -O0` executes only twice what `-O2` does. A
+direct comparison would need lgec as C, from a C backend.
+
 ## Finding where the time goes
 
 The compilers inline nearly every benchmark into `main`, so a profile by function says
