@@ -2,8 +2,10 @@
 """Compares two builds of lgec on bench/programs: is the new one faster?
 
 Each side is an lgec binary or a git revision, which is built in a worktree
-under build/ab/. Programs are timed as run.py times them, interleaved in random
-order on one core, with a 95% bootstrap interval on the median ratio.
+under build/ab/. lib/ belongs to a side, so it comes from the revision's tree,
+or from the tree a build/lgec binary sits in; the programs are this tree's.
+Programs are timed as run.py times them, interleaved in random order on one
+core, with a 95% bootstrap interval on the median ratio.
 
 On a shared machine that interval can exclude 1.00 when nothing changed, since
 it only sees noise within a run and not drift between runs. So the comparison
@@ -30,9 +32,11 @@ OUT = ROOT / "build" / "ab"
 
 
 def lgec(side):
-    """An lgec binary for a path or a git revision."""
+    """An lgec binary for a path or a git revision, and the tree whose lib/ goes with it."""
     if Path(side).is_file():
-        return Path(side).resolve()
+        binary = Path(side).resolve()
+        tree = binary.parent.parent
+        return binary, tree if (tree / "lib/std.lge").is_file() else ROOT
     rev = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{side}^{{commit}}"], cwd=ROOT,
                          capture_output=True, text=True)
     if rev.returncode:
@@ -44,7 +48,7 @@ def lgec(side):
             run.sh(["git", "-C", ROOT, "worktree", "add", "--detach", "--quiet", tree, sha])
         print(f"building {side} ({sha[:12]})", file=sys.stderr)
         run.sh(["make", "-C", tree, "-s", "build/lgec"])
-    return tree / "build/lgec"
+    return tree / "build/lgec", tree
 
 
 def instructions(binary, name):
@@ -89,9 +93,9 @@ def main():
     bins, rows = {}, {}
     for n in names:
         bins[n] = {}
-        for side, compiler in compilers.items():
+        for side, (compiler, tree) in compilers.items():
             bins[n][side] = OUT / f"{n}.{side}"
-            run.sh([compiler, "-o", bins[n][side], ROOT / "lib/std.lge", ROOT / "lib/float.lge", run.PROGRAMS / f"{n}.lge"])
+            run.sh([compiler, "-o", bins[n][side], tree / "lib/std.lge", tree / "lib/float.lge", run.PROGRAMS / f"{n}.lge"])
         outputs = [run.measure([bins[n][side]], cpu)[2] for side in ("old", "new")]
         if not run.same_output(*outputs):
             sys.exit(f"{n}: the two builds print different things")
