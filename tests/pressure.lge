@@ -1,0 +1,239 @@
+// More live values than registers, in the shapes live-range splitting handles:
+// several hot loops, each with its own hot values, so that every value deserves
+// a register somewhere and none deserves one everywhere.
+
+var calls int
+
+fn opaque(x int) int {
+  calls++
+  if calls < 0 { return opaque(x - 1) }
+  return x ^ calls
+}
+
+// Each inner loop only reads its values.
+fn read_only(a []int, n int) int {
+  v00 := a[0] * 3
+  v01 := a[1] * 4
+  v02 := a[2] * 5
+  v03 := a[3] * 6
+  v04 := a[4] * 7
+  v05 := a[5] * 8
+  v06 := a[6] * 9
+  v10 := a[7] * 10
+  v11 := a[8] * 11
+  v12 := a[9] * 12
+  v13 := a[10] * 13
+  v14 := a[11] * 14
+  v15 := a[12] * 15
+  v16 := a[13] * 16
+  v20 := a[14] * 17
+  v21 := a[15] * 18
+  v22 := a[16] * 19
+  v23 := a[17] * 20
+  v24 := a[18] * 21
+  v25 := a[19] * 22
+  v26 := a[20] * 23
+  v30 := a[21] * 24
+  v31 := a[22] * 25
+  v32 := a[23] * 26
+  v33 := a[24] * 27
+  v34 := a[25] * 28
+  v35 := a[26] * 29
+  v36 := a[27] * 30
+  v40 := a[28] * 31
+  v41 := a[29] * 32
+  v42 := a[30] * 33
+  v43 := a[31] * 34
+  v44 := a[32] * 35
+  v45 := a[33] * 36
+  v46 := a[34] * 37
+  v50 := a[35] * 38
+  v51 := a[36] * 39
+  v52 := a[37] * 40
+  v53 := a[38] * 41
+  v54 := a[39] * 42
+  v55 := a[40] * 43
+  v56 := a[41] * 44
+  t := 0
+  for i := 0; i < n; i++ {
+    for j := 0; j < 50; j++ { t = ((t ^ v00) + v01) * v02 + (v03 & t) - (v04 | j) + (v05 ^ v06 + t) }
+    for j := 0; j < 50; j++ { t = ((t ^ v10) + v11) * v12 + (v13 & t) - (v14 | j) + (v15 ^ v16 + t) }
+    for j := 0; j < 50; j++ { t = ((t ^ v20) + v21) * v22 + (v23 & t) - (v24 | j) + (v25 ^ v26 + t) }
+    for j := 0; j < 50; j++ { t = ((t ^ v30) + v31) * v32 + (v33 & t) - (v34 | j) + (v35 ^ v36 + t) }
+    for j := 0; j < 50; j++ { t = ((t ^ v40) + v41) * v42 + (v43 & t) - (v44 | j) + (v45 ^ v46 + t) }
+    for j := 0; j < 50; j++ { t = ((t ^ v50) + v51) * v52 + (v53 & t) - (v54 | j) + (v55 ^ v56 + t) }
+  }
+  return t + v00 + v01 + v02 + v03 + v04 + v05 + v06 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v30 + v31 + v32 + v33 + v34 + v35 + v36 + v40 + v41 + v42 + v43 + v44 + v45 + v46 + v50 + v51 + v52 + v53 + v54 + v55 + v56
+}
+
+// Each inner loop changes its values, and calls separate the loops.
+fn carried(a []int, n int) int {
+  c00 := a[0]
+  c01 := a[1]
+  c02 := a[2]
+  c10 := a[3]
+  c11 := a[4]
+  c12 := a[5]
+  c20 := a[6]
+  c21 := a[7]
+  c22 := a[8]
+  c30 := a[9]
+  c31 := a[10]
+  c32 := a[11]
+  c40 := a[12]
+  c41 := a[13]
+  c42 := a[14]
+  c50 := a[15]
+  c51 := a[16]
+  c52 := a[17]
+  for i := 0; i < n; i++ {
+    c00 += opaque(i)
+    for j := 0; j < 50; j++ {
+      c00 = c00 * 5 + c01
+      c01 = c01 ^ c00 >> 3
+      c02 += c01 & j
+    }
+    c10 += opaque(i)
+    for j := 0; j < 50; j++ {
+      c10 = c10 * 5 + c11
+      c11 = c11 ^ c10 >> 3
+      c12 += c11 & j
+    }
+    c20 += opaque(i)
+    for j := 0; j < 50; j++ {
+      c20 = c20 * 5 + c21
+      c21 = c21 ^ c20 >> 3
+      c22 += c21 & j
+    }
+    c30 += opaque(i)
+    for j := 0; j < 50; j++ {
+      c30 = c30 * 5 + c31
+      c31 = c31 ^ c30 >> 3
+      c32 += c31 & j
+    }
+    c40 += opaque(i)
+    for j := 0; j < 50; j++ {
+      c40 = c40 * 5 + c41
+      c41 = c41 ^ c40 >> 3
+      c42 += c41 & j
+    }
+    c50 += opaque(i)
+    for j := 0; j < 50; j++ {
+      c50 = c50 * 5 + c51
+      c51 = c51 ^ c50 >> 3
+      c52 += c51 & j
+    }
+  }
+  return c00 ^ c01 ^ c02 ^ c10 ^ c11 ^ c12 ^ c20 ^ c21 ^ c22 ^ c30 ^ c31 ^ c32 ^ c40 ^ c41 ^ c42 ^ c50 ^ c51 ^ c52
+}
+
+// Runs of uses in a block, with calls in between.
+fn between_calls(a []int, n int) int {
+  b0 := a[0]
+  b1 := a[1]
+  b2 := a[2]
+  b3 := a[3]
+  b4 := a[4]
+  b5 := a[5]
+  b6 := a[6]
+  b7 := a[7]
+  b8 := a[8]
+  b9 := a[9]
+  b10 := a[10]
+  b11 := a[11]
+  b12 := a[12]
+  b13 := a[13]
+  b14 := a[14]
+  b15 := a[15]
+  t := 0
+  for i := 0; i < n; i++ {
+    t += opaque(i)
+    t = (t ^ b0) * b1 + (b0 & i) + (b1 | t) - b0
+    t += opaque(i)
+    t = (t ^ b2) * b3 + (b2 & i) + (b3 | t) - b2
+    t += opaque(i)
+    t = (t ^ b4) * b5 + (b4 & i) + (b5 | t) - b4
+    t += opaque(i)
+    t = (t ^ b6) * b7 + (b6 & i) + (b7 | t) - b6
+    t += opaque(i)
+    t = (t ^ b8) * b9 + (b8 & i) + (b9 | t) - b8
+    t += opaque(i)
+    t = (t ^ b10) * b11 + (b10 & i) + (b11 | t) - b10
+    t += opaque(i)
+    t = (t ^ b12) * b13 + (b12 & i) + (b13 | t) - b12
+    t += opaque(i)
+    t = (t ^ b14) * b15 + (b14 & i) + (b15 | t) - b14
+  }
+  return t + b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10 + b11 + b12 + b13 + b14 + b15
+}
+
+fn floats(a []int, n int) int {
+  f00 := a[0] as f64
+  f01 := a[1] as f64
+  f02 := a[2] as f64
+  f03 := a[3] as f64
+  f04 := a[4] as f64
+  f05 := a[5] as f64
+  f06 := a[6] as f64
+  f10 := a[7] as f64
+  f11 := a[8] as f64
+  f12 := a[9] as f64
+  f13 := a[10] as f64
+  f14 := a[11] as f64
+  f15 := a[12] as f64
+  f16 := a[13] as f64
+  f20 := a[14] as f64
+  f21 := a[15] as f64
+  f22 := a[16] as f64
+  f23 := a[17] as f64
+  f24 := a[18] as f64
+  f25 := a[19] as f64
+  f26 := a[20] as f64
+  f30 := a[21] as f64
+  f31 := a[22] as f64
+  f32 := a[23] as f64
+  f33 := a[24] as f64
+  f34 := a[25] as f64
+  f35 := a[26] as f64
+  f36 := a[27] as f64
+  f40 := a[28] as f64
+  f41 := a[29] as f64
+  f42 := a[30] as f64
+  f43 := a[31] as f64
+  f44 := a[32] as f64
+  f45 := a[33] as f64
+  f46 := a[34] as f64
+  f50 := a[35] as f64
+  f51 := a[36] as f64
+  f52 := a[37] as f64
+  f53 := a[38] as f64
+  f54 := a[39] as f64
+  f55 := a[40] as f64
+  f56 := a[41] as f64
+  t := 0.0
+  for i := 0; i < n; i++ {
+    for j := 0; j < 50; j++ { t = (t + f00 - f01) * 0.25 + f02 - f03 + f04 - f05 + f06 }
+    for j := 0; j < 50; j++ { t = (t + f10 - f11) * 0.25 + f12 - f13 + f14 - f15 + f16 }
+    for j := 0; j < 50; j++ { t = (t + f20 - f21) * 0.25 + f22 - f23 + f24 - f25 + f26 }
+    for j := 0; j < 50; j++ { t = (t + f30 - f31) * 0.25 + f32 - f33 + f34 - f35 + f36 }
+    for j := 0; j < 50; j++ { t = (t + f40 - f41) * 0.25 + f42 - f43 + f44 - f45 + f46 }
+    for j := 0; j < 50; j++ { t = (t + f50 - f51) * 0.25 + f52 - f53 + f54 - f55 + f56 }
+  }
+  return ((t + f00 + f01 + f02 + f03 + f04 + f05 + f06 + f10 + f11 + f12 + f13 + f14 + f15 + f16 + f20 + f21 + f22 + f23 + f24 + f25 + f26 + f30 + f31 + f32 + f33 + f34 + f35 + f36 + f40 + f41 + f42 + f43 + f44 + f45 + f46 + f50 + f51 + f52 + f53 + f54 + f55 + f56) * 16.0) as int
+}
+
+fn main(args []str) int {
+  n := arg_int(args, 1, 100)
+  which := arg_int(args, 2, 15)
+  var a [50]int
+  for i := 0; i < len(a); i++ { a[i] = i * 7919 % 101 - 30 }
+  if which & 1 != 0 { print_int(read_only(a[:], n)) }
+  print("\n")
+  if which & 2 != 0 { print_int(carried(a[:], n)) }
+  print("\n")
+  if which & 4 != 0 { print_int(between_calls(a[:], n)) }
+  print("\n")
+  if which & 8 != 0 { print_int(floats(a[:], n)) }
+  print("\n")
+  return 0
+}

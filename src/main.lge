@@ -85,7 +85,7 @@ fn generate(f *Func) {
 }
 
 fn usage() {
-  die("usage: lgec [-check] [-no-fuse] [-dump function] -o output file.lge...")
+  die("usage: lgec [-check] [-no-fuse] [-few-regs] [-dump function] -o output file.lge...")
 }
 
 fn main(args []str) int {
@@ -97,6 +97,8 @@ fn main(args []str) int {
     a := args[i]
     if str_eq(a, "-check") {
       opt_check = true
+    } else if str_eq(a, "-few-regs") {
+      opt_few_regs = true
     } else if str_eq(a, "-no-fuse") {
       opt_no_fuse = true
     } else if str_eq(a, "-o") || str_eq(a, "-dump") {

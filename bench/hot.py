@@ -32,10 +32,14 @@ for line in text.splitlines():
         continue
     counts[addr] = counts.get(addr, 0) + int(m.group(2))
 total = sum(counts.values())
-print(f"{total} instructions")
+listing = subprocess.run(["objdump", "-d", "--no-show-raw-insn", args[0]], capture_output=True, text=True).stdout.splitlines()
+pattern = re.compile(r"\s+([0-9a-f]+):\s+(.*)")
+frame = sum(counts.get(int(m.group(1), 16), 0) for m in map(pattern.match, listing) if m and "[sp" in m.group(2))
+print(f"{total} instructions, {frame} of them access the frame")
 gap = False
-for line in subprocess.run(["objdump", "-d", "--no-show-raw-insn", args[0]], capture_output=True, text=True).stdout.splitlines():
-    m = re.match(r"\s+([0-9a-f]+):\s+(.*)", line)
+name = ""
+for line in listing:
+    m = pattern.match(line)
     if not m:
         if line.endswith(">:"):
             name = line.split()[1]

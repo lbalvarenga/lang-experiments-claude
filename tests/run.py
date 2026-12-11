@@ -64,7 +64,7 @@ src, exe = OUT / "t.lge", OUT / "t"
 
 for test in sorted((ROOT / "tests").glob("*.lge")):
     want = test.with_suffix(".out").read_text()
-    for flags in ([], ["-check"], ["-no-fuse"]):
+    for flags in ([], ["-check"], ["-no-fuse"], ["-few-regs"]):
         built = run(LGEC, *flags, "-o", exe, *LIB, test)
         check(test.name, built.returncode == 0, built.stderr)
         if built.returncode == 0:

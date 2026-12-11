@@ -7,6 +7,9 @@ const INT_REGS = 0x3ff8ffff       // x0-x15, x19-x29
 const FP_REGS = 0x1fffffff        // v0-v28
 const INT_CALLEE_SAVED = 0x3ff80000
 const FP_CALLEE_SAVED = 0xff00
+// What -few-regs leaves, to make spilling and splitting happen all the time.
+const FEW_INT_REGS = 0x180007     // x0-x2, x19, x20
+const FEW_FP_REGS = 0x103         // v0, v1, v8
 const CALLER_SAVED = 0x4007ffff | 0xffff00ff << 32
 
 struct Seg {
@@ -36,6 +39,7 @@ var nwebs int
 var occupied []u64
 var occ_words int
 var frame_slots int
+var opt_few_regs bool
 
 fn web_of(v *Value) *Web {
   w := v.web
@@ -287,7 +291,7 @@ fn new_web(v *Value) {
   w.slot = -1
   w.fp = v.type == MD || v.type == MQ
   w.quad = v.type == MQ
-  if v.op == O_CONST || v.op == O_FCONST { w.remat = v }
+  if v.op == O_CONST || v.op == O_FCONST || v.op == O_SLOT { w.remat = v }
   v.web = w
   webs[nwebs] = w
   nwebs++
@@ -376,35 +380,99 @@ fn coalesce(f *Func) {
 
 // ---- Costs and constraints ----
 
-fn frequency(depth int) int {
-  n := 1
-  for i := 0; i < depth && i < 8; i++ { n *= 8 }
-  return n
+const ENTRY_FREQ = 1024
+const MAX_FREQ = 1 << 36
+
+// Whether b leads straight into a loop that it isn't part of.
+fn enters_loop(b *Block) bool {
+  return b.kind == B_JUMP && b.succs.at[0].depth > b.depth
 }
 
-fn count_access(v *Value, depth int) {
-  if v.web != nil { web_of(v).weight += frequency(depth) }
+// How much of b's frequency goes to successor i: loops are assumed to be
+// entered and to run eight times, other branches to go either way, and traps
+// never to happen.
+fn edge_frequency(b *Block, i int) int {
+  s := b.succs.at[i]
+  if b.kind != B_BRANCH { return b.freq / b.succs.n }
+  other := b.succs.at[1 - i]
+  if s.kind == B_TRAP && other.kind != B_TRAP { return 0 }
+  if other.kind == B_TRAP && s.kind != B_TRAP { return b.freq }
+  if s.depth < b.depth && other.depth >= b.depth { return b.freq / 8 }
+  if other.depth < b.depth && s.depth >= b.depth { return b.freq - b.freq / 8 }
+  if enters_loop(s) && !enters_loop(other) { return b.freq - b.freq / 8 }
+  if enters_loop(other) && !enters_loop(s) { return b.freq / 8 }
+  return b.freq / 2
 }
 
-fn prefer(v *Value, reg int, depth int) {
-  if v.block != nil && v.web != nil { web_of(v).pref[reg & 31] += frequency(depth) }
+// Instructions it takes to recompute a constant or a slot address.
+fn remat_cost(v *Value) int {
+  if v.op == O_SLOT { return 1 }
+  n := 0
+  if v.op == O_FCONST {
+    if v.imm & ((1 << 48) - 1) == 0 { return 1 }
+    n = 1
+  }
+  skip := 0
+  if v.imm < 0 { skip = 0xffff }
+  chunks := 4
+  if v.type == MW { chunks = 2 }
+  for i := 0; i < chunks; i++ {
+    if v.imm >> (i * 16) & 0xffff != skip { n++ }
+  }
+  return larger(n, 1)
 }
 
-fn visit_call_args(v *Value, depth int) int {
+// Blocks have to be in an order that puts predecessors first, except around
+// back edges.
+fn estimate_frequencies(f *Func) {
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    b.freq = 0
+    if b == f.entry { b.freq = ENTRY_FREQ }
+    for j := 0; j < b.preds.n; j++ {
+      p := b.preds.at[j]
+      if p.order >= b.order { continue }
+      for k := 0; k < p.succs.n; k++ {
+        if p.succs.at[k] == b { b.freq += edge_frequency(p, k) }
+      }
+    }
+    if b.loop != nil && b.loop.header == b { b.freq *= 8 }
+    b.freq = larger(1, smaller(b.freq, MAX_FREQ))
+  }
+}
+
+fn count_access(v *Value, freq int) {
+  if v.web != nil { web_of(v).weight += freq }
+}
+
+fn prefer(v *Value, reg int, freq int) {
+  if v.block != nil && v.web != nil { web_of(v).pref[reg & 31] += freq }
+}
+
+// Both sides of a move would like the same register.
+fn relate_move(v *Value) {
+  if v.op != O_MOVE || v.args[0].web == nil { return }
+  x := web_of(v)
+  y := web_of(v.args[0])
+  if x.phi == nil { x.phi = y }
+  if y.phi == nil { y.phi = x }
+}
+
+fn visit_call_args(v *Value, freq int) int {
   ints := 0
   floats := 0
   used := 0
   if v.op == O_SYSCALL {
-    for i := 1; i < 7; i++ { prefer(v.args[i], i - 1, depth) }
+    for i := 1; i < 7; i++ { prefer(v.args[i], i - 1, freq) }
     return 0x13f
   }
   for i := 0; i < v.args.len; i++ {
     if v.args[i].type == MD {
-      prefer(v.args[i], floats, depth)
+      prefer(v.args[i], floats, freq)
       used |= 1 << (32 + floats)
       floats++
     } else {
-      prefer(v.args[i], ints, depth)
+      prefer(v.args[i], ints, freq)
       used |= 1 << ints
       ints++
     }
@@ -440,33 +508,34 @@ fn analyze(f *Func, calls []CallSite) {
   for i := 0; i < f.blocks.n; i++ {
     b := f.blocks.at[i]
     for v := b.first; v != nil; v = v.next {
-      if v.type != MV { count_access(v, b.depth) }
+      if v.type != MV { count_access(v, b.freq) }
+      relate_move(v)
       if v.op == O_PHI { continue }
       for j := 0; j < v.args.len; j++ {
-        if in_register(v, j) { count_access(v.args[j], b.depth) }
+        if in_register(v, j) { count_access(v.args[j], b.freq) }
       }
       if v.op == O_CALL || v.op == O_SYSCALL {
         c := &calls[ncalls]
         ncalls++
         c.pos = v.pos
-        c.clobbers = visit_call_args(v, b.depth) | 1
+        c.clobbers = visit_call_args(v, b.freq) | 1
         if v.op == O_CALL { c.clobbers |= callee_clobbers(v.func) }
         if v.op == O_CALL && v.type == MD { c.clobbers |= 1 << 32 }
-        if v.type != MV { prefer(v, 0, b.depth) }
+        if v.type != MV { prefer(v, 0, b.freq) }
       }
       if v.op == O_RES2 {
         calls[ncalls - 1].clobbers |= 2
-        prefer(v, 1, b.depth)
+        prefer(v, 1, b.freq)
       }
     }
     if b.kind == B_RET {
-      for j := 0; j < b.ctl.len; j++ { prefer(b.ctl[j], j, b.depth) }
+      for j := 0; j < b.ctl.len; j++ { prefer(b.ctl[j], j, b.freq) }
     }
-    for j := 0; j < b.ctl.len; j++ { count_access(b.ctl[j], b.depth) }
+    for j := 0; j < b.ctl.len; j++ { count_access(b.ctl[j], b.freq) }
   }
   for v := f.entry.first; v != nil; v = v.next {
     if v.op != O_PARAM { continue }
-    prefer(v, param_reg(f, v), 0)
+    prefer(v, param_reg(f, v), ENTRY_FREQ)
   }
   for i := 0; i < nwebs; i++ {
     w := webs[i]
@@ -483,8 +552,8 @@ fn analyze(f *Func, calls []CallSite) {
       }
       for k = low; k < ncalls && calls[k].pos + 1 < s.to; k++ { w.avoid |= calls[k].clobbers }
     }
+    if w.remat != nil { w.weight = w.weight * remat_cost(w.remat) / 2 }
     w.priority = w.weight * 1024 / (length + 4)
-    if w.remat != nil { w.priority = w.priority / 2 }
     if w.fp { w.avoid = w.avoid >> 32 }
     // Callees only save the low half of v8-v15.
     if w.quad && w.avoid != 0 { w.avoid |= FP_CALLEE_SAVED }
@@ -557,6 +626,10 @@ fn choose_register(w *Web, used_saved *int) int {
     allowed = FP_REGS
     saved = FP_CALLEE_SAVED
   }
+  if opt_few_regs {
+    allowed = FEW_INT_REGS
+    if w.fp { allowed = FEW_FP_REGS }
+  }
   allowed = allowed & ~w.avoid
   wanted := -1
   if w.phi != nil {
@@ -568,12 +641,12 @@ fn choose_register(w *Web, used_saved *int) int {
   best_score := 0
   for bits := allowed; bits != 0; bits &= bits - 1 {
     r := ctz(bits as u64)
-    score := w.pref[r] * 4 + 2
-    if r + base == wanted { score += 8 }
+    score := w.pref[r] * 4 + 2 * ENTRY_FREQ
+    if r + base == wanted { score += 8 * ENTRY_FREQ }
     // Saving a register costs a store and a load.
     if saved >> r & 1 != 0 {
-      score -= 1
-      if *used_saved >> (r + base) & 1 == 0 { score -= 2 }
+      score -= ENTRY_FREQ
+      if *used_saved >> (r + base) & 1 == 0 { score -= 2 * ENTRY_FREQ }
     }
     if best >= 0 && score <= best_score { continue }
     if reg_busy(r + base, w.segs) { continue }
@@ -582,7 +655,9 @@ fn choose_register(w *Web, used_saved *int) int {
   }
   if best < 0 { return -1 }
   if saved >> best & 1 != 0 && *used_saved >> (best + base) & 1 == 0 {
-    if w.remat != nil && w.weight <= 3 { return -1 }
+    // A constant is better recomputed if that's cheaper. Leaving other values
+    // in the frame by the same reasoning saves instructions but not time.
+    if w.remat != nil && w.weight < 2 * ENTRY_FREQ { return -1 }
     *used_saved |= 1 << (best + base)
   }
   return best + base
@@ -607,13 +682,9 @@ fn sort_webs(a []*Web, tmp []*Web) {
   }
 }
 
-fn allocate_registers(f *Func) int {
-  F = f
-  duplicate_returns(f)
-  split_entry_values(f)
-  split_critical_edges(f)
-  layout_blocks(f)
-
+// One attempt at giving every web a register. Returns the callee-saved
+// registers in use.
+fn assign_registers(f *Func) int {
   count := 0
   ncalls := 0
   pos := 0

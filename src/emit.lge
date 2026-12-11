@@ -153,7 +153,14 @@ fn put_frame(op int, reg int, off int) {
 }
 
 fn rematerialize(reg int, c *Value) {
-  if c.op == O_FCONST { put_fconst(reg - 32, c.imm) } else { put_const(reg, c.imm, c.type == MX) }
+  if c.op == O_FCONST {
+    put_fconst(reg - 32, c.imm)
+  } else if c.op == O_SLOT {
+    wrote(reg)
+    put_add_imm(reg, SP, slot_offset(c))
+  } else {
+    put_const(reg, c.imm, c.type == MX)
+  }
 }
 
 // The register holding v, loading it into a temporary when it has none.
@@ -213,7 +220,7 @@ const LOC_SLOT = 64
 struct Move {
   dst int
   src int        // register or LOC_SLOT + index, -1 for a constant
-  konst *Value   // a constant
+  konst *Value   // a constant or slot address to recompute
   quad bool
   done bool
 }
@@ -325,7 +332,7 @@ fn resolve_moves() {
     if m.konst == nil { continue }
     k := m.konst
     if m.dst >= LOC_SLOT {
-      if k.op == O_FCONST { put_const(17, k.imm, true) } else { put_const(17, k.imm, k.type == MX) }
+      if k.op == O_FCONST { put_const(17, k.imm, true) } else { rematerialize(17, k) }
       frame_store(17, spill_base + (m.dst - LOC_SLOT) * 8)
     } else {
       rematerialize(m.dst, k)
@@ -737,7 +744,7 @@ fn emit_value(v *Value) {
     }
     return
   case O_SLOT:
-    if v.uses == 0 { return }
+    if v.uses == 0 || web_of(v).reg < 0 && web_of(v).remat != nil { return }
     put_add_imm(def(v), SP, slot_offset(v))
   case O_ADD: emit_arith(v, 0x0b000000)
   case O_SUB: emit_arith(v, 0x4b000000)

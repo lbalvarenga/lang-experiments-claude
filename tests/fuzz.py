@@ -366,7 +366,7 @@ def check(seed):
         return seed, "gcc: " + err.decode()[:300]
     want = run([cbin])
     result = None
-    for flags in (["-no-fuse"], ["-no-fuse", "-check"]):
+    for flags in (["-no-fuse"], ["-no-fuse", "-few-regs"], ["-no-fuse", "-check"]):
         code, out, err = run([LGEC, *flags, "-o", lbin, ROOT / "lib/std.lge", lf])
         if code:
             result = f"lgec {flags}: exit {code} {(out + err).decode()[:300]}"

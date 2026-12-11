@@ -54,6 +54,7 @@ struct Value {
   next *Value
   id int
   uses int
+  split bool   // a move made by live-range splitting
   // Scratch for whichever pass is running.
   link *Value
   mark int
@@ -97,6 +98,7 @@ struct Block {
   dom_out int
   loop *Loop
   depth int
+  freq int
   link *Block
   mark int
   start int

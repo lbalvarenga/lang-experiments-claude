@@ -1,5 +1,5 @@
-// Static ELF executable with a symbol table, so that objdump, gdb, perf and
-// Valgrind can name functions.
+// Static ELF executable with a symbol table, so that objdump and gdb can name
+// functions.
 
 const SYS_FCHMOD = 52
 const PAGE = 4096

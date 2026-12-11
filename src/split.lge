@@ -1,0 +1,322 @@
+// Live-range splitting. A web that found no register is cut into pieces that
+// are easier to place, and allocation starts over. The pieces are joined by
+// O_MOVE, which turns into a load, a store or a register move depending on
+// where its two sides end up. Cuts are made where they execute rarely:
+//
+//   - on entry to a loop, for a value the loop only reads
+//   - on entry to and exit from a loop, for one it also changes
+//   - before the first of several uses in a block with no call between them
+//
+// The pieces can push out other webs, which are cut in the next round. Once
+// the rounds are over, moves that didn't help are taken out.
+
+const SPLIT_ROUNDS = 2
+// Below this a web costs too little for splitting it to pay.
+const SPLIT_WEIGHT = 2 * ENTRY_FREQ
+
+fn insert_move(x *Value, at *Value, b *Block) *Value {
+  m := value1(O_MOVE, x.type, x)
+  m.split = true
+  if at == nil { append(b, m) } else { insert_before(at, m) }
+  return m
+}
+
+fn first_after_phis(b *Block) *Value {
+  v := b.first
+  for v != nil && (v.op == O_PHI || v.op == O_PARAM) { v = v.next }
+  return v
+}
+
+// Where operand j of v is read: a phi reads at the end of the predecessor.
+fn use_block(v *Value, j int) *Block {
+  if v.op == O_PHI { return v.block.preds.at[j] }
+  return v.block
+}
+
+// Whether the operand takes part in allocation at all.
+fn reads(v *Value, j int) bool { return v.op != O_RES2 && in_register(v, j) }
+
+// ---- Values a loop only reads ----
+
+fn entry_to(l *Loop) *Block {
+  created := false
+  pre := preheader(l, &created)
+  if created { die("loop has no preheader") }
+  return pre
+}
+
+// The innermost loop around b, if v comes from outside it and isn't already a
+// piece that was cut there. Going straight to the innermost loop costs a load
+// per iteration of the loops around it, but one round of cutting is enough.
+fn loop_entered(v *Value, b *Block) *Loop {
+  l := b.loop
+  if l == nil || in_loop(v.block, l) || v.split && v.block == entry_to(l) { return nil }
+  return l
+}
+
+struct Cut {
+  loop *Loop
+  move *Value
+  next *Cut
+}
+
+fn cut_at_entry(v *Value, b *Block, cuts **Cut) *Value {
+  l := loop_entered(v, b)
+  if l == nil { return nil }
+  for c := *cuts; c != nil; c = c.next {
+    if c.loop == l { return c.move }
+  }
+  c := new(&pass_arena, Cut)
+  c.loop = l
+  c.move = insert_move(v, nil, entry_to(l))
+  c.next = *cuts
+  *cuts = c
+  return c.move
+}
+
+fn split_at_entries(f *Func, v *Value) bool {
+  cuts := nil as *Cut
+  left := v.uses
+  for i := 0; i < f.blocks.n && left > 0; i++ {
+    b := f.blocks.at[i]
+    for u := b.first; u != nil; u = u.next {
+      for j := 0; j < u.args.len; j++ {
+        if u.args[j] != v { continue }
+        left--
+        if !reads(u, j) || u.split { continue }
+        m := cut_at_entry(v, use_block(u, j), &cuts)
+        if m != nil { u.args[j] = m }
+      }
+    }
+    for j := 0; j < b.ctl.len; j++ {
+      if b.ctl[j] != v { continue }
+      left--
+      m := cut_at_entry(v, b, &cuts)
+      if m != nil { b.ctl[j] = m }
+    }
+  }
+  return cuts != nil
+}
+
+// ---- Values a loop changes ----
+
+// The one block all exits from the loop lead to, if there is just one.
+fn only_exit(l *Loop) *Block {
+  e := nil as *Block
+  for i := 0; i < l.blocks.n; i++ {
+    b := l.blocks.at[i]
+    for j := 0; j < b.succs.n; j++ {
+      s := b.succs.at[j]
+      if in_loop(s, l) { continue }
+      if e != nil && s != e { return nil }
+      e = s
+    }
+  }
+  return e
+}
+
+fn escapes_loop(f *Func, v *Value, l *Loop) bool {
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for u := b.first; u != nil; u = u.next {
+      for j := 0; j < u.args.len; j++ {
+        if u.args[j] == v && !in_loop(use_block(u, j), l) { return true }
+      }
+    }
+    if in_loop(b, l) { continue }
+    for j := 0; j < b.ctl.len; j++ {
+      if b.ctl[j] == v { return true }
+    }
+  }
+  return false
+}
+
+fn cut_at_exit(f *Func, v *Value, l *Loop, e *Block) {
+  m := insert_move(v, first_after_phis(e), e)
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for u := b.first; u != nil; u = u.next {
+      for j := 0; j < u.args.len; j++ {
+        if u.args[j] == v && u != m && !in_loop(use_block(u, j), l) { u.args[j] = m }
+      }
+    }
+    if in_loop(b, l) { continue }
+    for j := 0; j < b.ctl.len; j++ {
+      if b.ctl[j] == v { b.ctl[j] = m }
+    }
+  }
+}
+
+fn spans_more_than(w *Web, l *Loop) bool {
+  for s := w.segs; s != nil; s = s.next {
+    for i := 0; i < F.blocks.n; i++ {
+      b := F.blocks.at[i]
+      if s.from < b.end && b.start < s.to && !in_loop(b, l) { return true }
+    }
+  }
+  return false
+}
+
+// Separates the part of a web that circulates in a loop from the rest.
+fn split_around_loop(f *Func, phi *Value) bool {
+  l := phi.block.loop
+  if l == nil || l.header != phi.block { return false }
+  w := web_of(phi)
+  if !spans_more_than(w, l) { return false }
+  e := only_exit(l)
+  var leaving Values
+  for i := 0; i < l.blocks.n; i++ {
+    for v := l.blocks.at[i].first; v != nil; v = v.next {
+      if v.web != nil && web_of(v) == w && escapes_loop(f, v, l) { push_value(&leaving, v) }
+    }
+  }
+  if leaving.n > 0 && e == nil { return false }
+  any := false
+  for j := 0; j < phi.args.len; j++ {
+    x := phi.args[j]
+    p := phi.block.preds.at[j]
+    if in_loop(p, l) || x.block == nil || x.split && x.block == p { continue }
+    phi.args[j] = insert_move(x, nil, p)
+    any = true
+  }
+  for i := 0; i < leaving.n; i++ {
+    v := leaving.at[i]
+    if v.split && v.block == e { continue }
+    cut_at_exit(f, v, l, e)
+    any = true
+  }
+  return any
+}
+
+// ---- Uses close together ----
+
+fn is_call(v *Value) bool { return v.op == O_CALL || v.op == O_SYSCALL }
+
+fn split_run(v *Value, start *Value, stop *Value) bool {
+  n := 0
+  for u := start; u != stop; u = u.next {
+    if u.op == O_PHI || u.split { continue }
+    for j := 0; j < u.args.len; j++ {
+      if u.args[j] == v && reads(u, j) { n++ }
+    }
+  }
+  if n < 2 { return false }
+  m := nil as *Value
+  for u := start; u != stop; u = u.next {
+    if u.op == O_PHI || u.split { continue }
+    for j := 0; j < u.args.len; j++ {
+      if u.args[j] != v || !reads(u, j) { continue }
+      if m == nil { m = insert_move(v, u, u.block) }
+      u.args[j] = m
+    }
+  }
+  return true
+}
+
+fn split_in_blocks(f *Func, v *Value) bool {
+  if v.uses < 2 { return false }
+  any := false
+  for i := v.block.order; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    // A piece that was cut in this block is as short as it gets.
+    if v.split && v.block == b { continue }
+    start := b.first
+    for start != nil {
+      stop := start
+      for stop != nil && !is_call(stop) { stop = stop.next }
+      // A call reads its operands before it overwrites anything.
+      if stop != nil { stop = stop.next }
+      if split_run(v, start, stop) { any = true }
+      start = stop
+    }
+  }
+  return any
+}
+
+// ---- Driver ----
+
+fn has_home(v *Value) bool { return web_of(v).reg >= 0 }
+
+fn split_failures(f *Func) bool {
+  var failed Values
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next {
+      if v.web != nil && v.uses > 0 && !has_home(v) && web_of(v).weight >= SPLIT_WEIGHT { push_value(&failed, v) }
+    }
+  }
+  any := false
+  for i := 0; i < failed.n; i++ {
+    v := failed.at[i]
+    if split_at_entries(f, v) || v.op == O_PHI && split_around_loop(f, v) || split_in_blocks(f, v) { any = true }
+  }
+  return any
+}
+
+// A move is only worth having when what it reads is better placed for the
+// uses on the far side, or when it stores a register to the frame for later.
+fn pays(m *Value) bool {
+  x := m.args[0]
+  return has_home(m) || has_home(x) && x.block.depth > m.block.depth
+}
+
+fn undo_splits(f *Func, all bool) bool {
+  any := false
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; {
+      next := v.next
+      if v.split && (all || !pays(v)) {
+        replace(v, v.args[0])
+        unlink(v)
+        any = true
+      }
+      v = next
+    }
+  }
+  return any
+}
+
+// Estimated frame accesses and moves, in units of block frequency.
+fn allocation_cost(f *Func, saved int) int {
+  cost := 0
+  for i := 0; i < nwebs; i++ {
+    w := webs[i]
+    if w.merged == nil && w.reg < 0 { cost += w.weight }
+  }
+  for bits := saved; bits != 0; bits &= bits - 1 { cost += 2 * ENTRY_FREQ }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; v = v.next {
+      if v.split && has_home(v) && has_home(v.args[0]) && web_of(v).reg != web_of(v.args[0]).reg { cost += b.freq }
+    }
+  }
+  return cost
+}
+
+fn allocate_registers(f *Func) int {
+  F = f
+  duplicate_returns(f)
+  split_entry_values(f)
+  split_critical_edges(f)
+  layout_blocks(f)
+  estimate_frequencies(f)
+
+  saved := assign_registers(f)
+  before := allocation_cost(f, saved)
+  rounds := 0
+  for rounds < SPLIT_ROUNDS && split_failures(f) {
+    count_uses(f)
+    saved = assign_registers(f)
+    rounds++
+  }
+  if rounds == 0 { return saved }
+  for undo_splits(f, false) {
+    count_uses(f)
+    saved = assign_registers(f)
+  }
+  if allocation_cost(f, saved) >= before && undo_splits(f, true) {
+    count_uses(f)
+    saved = assign_registers(f)
+  }
+  return saved
+}
