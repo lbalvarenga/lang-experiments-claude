@@ -20,11 +20,12 @@ The language shall be called LanguageExperiment (extension .lge).
 
 ## Usage
 
-Needs an AArch64 Linux machine with GCC, make and Python 3. The benchmarks also use Valgrind.
+Needs an AArch64 Linux machine with GCC, make and Python 3. The benchmarks also use Valgrind,
+and Clang when it's installed.
 
     make            # bootstrap build/lgec from the C seed
     make test       # language tests, diagnostics, and differential fuzzing against GCC
-    make bench      # compare with GCC and write bench/results.md
+    make bench      # compare with GCC and Clang and write bench/results.md
 
     build/lgec -o hello lib/std.lge hello.lge
 
@@ -33,8 +34,9 @@ Needs an AArch64 Linux machine with GCC, make and Python 3. The benchmarks also 
 `-stats` prints what each pass changed, `-lines file` writes which source line each
 instruction came from, and `-dump name` prints a function's IR.
 
-    python3 bench/heat.py richards          # hot source lines, LGE next to GCC
-    python3 bench/heat.py --serve           # the same as a local page, for every benchmark
+    python3 bench/heat.py richards                            # hot lines, LGE next to GCC and Clang
+    python3 bench/heat.py --vs lge --vs "lge -no-fuse" nbody  # what one flag changes
+    python3 bench/heat.py --serve                             # the same as a local page
 
 ## Layout
 

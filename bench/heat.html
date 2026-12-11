@@ -7,54 +7,94 @@
 <style>
   :root {
     --bg: #fbfbfa; --panel: #ffffff; --fg: #1d1d1b; --dim: #7a7a74; --line: #e6e5e1;
-    --heat: #e4572e; --accent: #2a6fdb; --asm: #f3f2ef;
+    --heat: #e4572e; --accent: #2a6fdb; --asm: #f3f2ef; --good: #2f8a4c;
     color-scheme: light dark;
   }
   @media (prefers-color-scheme: dark) {
     :root { --bg: #161615; --panel: #1e1e1c; --fg: #e8e6e1; --dim: #8c8a84; --line: #2e2d2a;
-            --heat: #ff7043; --accent: #6fa3ff; --asm: #252523; }
+            --heat: #ff7043; --accent: #6fa3ff; --asm: #252523; --good: #5cc27e; }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
-  header { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
-           padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header { position: sticky; top: 0; z-index: 2; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 8px 16px; }
+  .bar + .bar { border-top: 1px solid var(--line); padding-top: 6px; }
   h1 { font-size: 15px; margin: 0 8px 0 0; }
-  select, button, label { font: inherit; color: inherit; }
-  select, button { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+  select, button, label, input { font: inherit; color: inherit; }
+  select, button, input[type=text] { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+  input[type=text] { min-width: 0; }
+  #args { width: 9em; }
+  #add-side { width: 22em; max-width: 100%; }
   button { cursor: pointer; }
   button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  .seg { display: inline-flex; }
+  .seg button { border-radius: 0; }
+  .seg button:first-child { border-radius: 6px 0 0 6px; }
+  .seg button:last-child { border-radius: 0 6px 6px 0; border-left: 0; }
+  .seg button.on, button.on { border-color: var(--accent); color: var(--accent); }
+  #sides { display: contents; }
+  .side { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 6px;
+          padding: 2px 4px 2px 8px; font: 12.5px ui-monospace, Menlo, Consolas, monospace; }
+  .side button { border: 0; padding: 0 4px; background: none; color: var(--dim); }
+  .label { color: var(--dim); font-size: 12px; }
   #status { color: var(--dim); margin-left: auto; white-space: pre-wrap; }
   #status.error { color: var(--heat); }
   main { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; padding: 16px; }
+  @media (max-width: 480px) { main { grid-template-columns: 1fr; } }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
   section > h2 { font-size: 13px; margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--line);
-                 display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
-  .total { color: var(--dim); font-weight: normal; }
+                 display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .total { color: var(--dim); font-weight: normal; font-family: system-ui, sans-serif; }
   .tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 12px; border-bottom: 1px solid var(--line); }
   .tabs button { font-size: 12px; padding: 2px 8px; }
-  .tabs button.on { border-color: var(--accent); color: var(--accent); }
   .src { font: 12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; overflow-x: auto; }
   .row { display: grid; grid-template-columns: 4.5em 3.5em 1fr; white-space: pre; cursor: default; }
+  .delta .row { grid-template-columns: 4.5em 4.5em 3.5em 1fr; }
   .row.hot { cursor: pointer; }
   .row.hot:hover { outline: 1px solid var(--accent); outline-offset: -1px; }
   .pct { text-align: right; padding-right: 8px; color: var(--dim); }
   .row.hot .pct { color: var(--fg); }
+  .d { text-align: right; padding-right: 8px; }
+  .up { color: var(--heat); }
+  .down { color: var(--good); }
   .num { text-align: right; padding-right: 10px; color: var(--dim); user-select: none; }
   .gap { color: var(--dim); padding-left: 8em; }
   .asm { background: var(--asm); padding: 4px 0 6px; border-block: 1px solid var(--line); }
   .asm div { display: grid; grid-template-columns: 4.5em 7em 1fr; white-space: pre; padding-right: 12px; }
   .asm .fn { color: var(--dim); }
-  .empty { padding: 24px 12px; color: var(--dim); }
+  .ins { display: grid; grid-template-columns: 4.5em 6.5em 1fr auto; white-space: pre; padding-right: 12px; }
+  .ins .loc { color: var(--dim); padding-left: 12px; }
+  .ins.linked { cursor: pointer; }
+  .ins.linked:hover { outline: 1px solid var(--accent); outline-offset: -1px; }
+  .fnhead { padding: 8px 12px 2px; font-weight: 600; display: flex; gap: 8px; }
+  .fnhead span { color: var(--dim); font-weight: normal; }
+  .flash { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .empty, .note { padding: 24px 12px; color: var(--dim); }
+  .note { padding: 8px 12px; border-bottom: 1px solid var(--line); }
 </style>
 </head>
 <body>
 <header>
-  <h1>LGE heat</h1>
-  <select id="target" aria-label="Program"></select>
-  <select id="metric" aria-label="Metric"></select>
-  <label><input type="checkbox" id="cold"> show cold lines</label>
-  <button id="refresh" title="Runs make, recompiles and profiles again">make &amp; re-profile</button>
-  <span id="status"></span>
+  <div class="bar">
+    <h1>LGE heat</h1>
+    <select id="target" aria-label="Program"></select>
+    <input type="text" id="args" aria-label="Program arguments" title="Arguments for the program; Enter to profile">
+    <select id="metric" aria-label="Metric"></select>
+    <div class="seg" role="group" aria-label="View">
+      <button id="view-source">Source</button><button id="view-asm">Assembly</button>
+    </div>
+    <label><input type="checkbox" id="cold"> <span id="cold-label">show cold lines</span></label>
+    <button id="pin" title="Remember these numbers, and show each line's change from them">pin baseline</button>
+    <button id="refresh" title="Runs make, recompiles and profiles again">make &amp; re-profile</button>
+    <span id="status"></span>
+  </div>
+  <div class="bar">
+    <span class="label">sides</span>
+    <span id="sides"></span>
+    <input type="text" id="add-side" aria-label="Add a side" placeholder="add: lge -no-fuse, clang -O1 -fno-vectorize…">
+    <button id="add">add</button>
+  </div>
 </header>
 <main id="panes"></main>
 <script>
@@ -65,31 +105,112 @@ const el = (tag, cls, text) => {
   if (text !== undefined) e.textContent = text
   return e
 }
-let data = null
-const chosen = {}  // side -> file shown
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("heat-" + k); return v === null ? d : JSON.parse(v) } catch { return d } },
+  set(k, v) { try { localStorage.setItem("heat-" + k, JSON.stringify(v)) } catch {} },
+}
+const api = path => fetch(path, { headers: { "X-Heat": "1" } }).then(async r => {
+  const body = await r.json()
+  if (body.error) throw new Error(body.error)
+  return body
+})
+
+let config = null
+let data = null      // name, args, metrics, sides {label: side}, order [labels], sources
+let baseline = null  // {label: side}, from a pinned profile
+let loading = 0
+const chosen = {}    // label -> file shown
+let view = store.get("view", "source")
+let custom = store.get("custom", [])
+let picked = null
 
 function status(text, error) {
   $("status").textContent = text
   $("status").classList.toggle("error", !!error)
 }
 
-async function load(fresh) {
-  const t = $("target").value
-  status(fresh ? "make, compile and profile…" : "compiling and profiling…")
-  $("refresh").disabled = true
-  try {
-    const r = await fetch(`/profile?t=${encodeURIComponent(t)}${fresh ? "&fresh=1" : ""}`)
-    const body = await r.json()
-    if (body.error) throw new Error(body.error)
-    data = body
-    if (!$("metric").options.length) data.metrics.forEach((m, i) => $("metric").add(new Option(m, i)))
-    status(`${data.name} ${data.args.join(" ")}`)
-    render()
-  } catch (e) {
-    status(e.message, true)
-  } finally {
-    $("refresh").disabled = false
+function allSides() { return [...Object.keys(config.sides), ...custom.filter(s => !(s in config.sides))] }
+
+function drawSides() {
+  const box = $("sides")
+  box.replaceChildren()
+  for (const spec of allSides()) {
+    const label = el("label", "side")
+    const check = el("input")
+    check.type = "checkbox"
+    check.checked = picked.includes(spec)
+    check.onchange = () => {
+      picked = check.checked ? allSides().filter(s => s === spec || picked.includes(s)) : picked.filter(s => s !== spec)
+      store.set("picked", picked)
+      load(false)
+    }
+    label.append(check, el("span", "", spec))
+    label.title = config.sides[spec] || spec
+    if (!(spec in config.sides)) {
+      const x = el("button", "", "×")
+      x.title = "remove"
+      x.onclick = e => {
+        e.preventDefault()
+        custom = custom.filter(s => s !== spec)
+        picked = picked.filter(s => s !== spec)
+        store.set("custom", custom)
+        store.set("picked", picked)
+        drawSides()
+        load(false)
+      }
+      label.append(x)
+    }
+    box.append(label)
   }
+}
+
+function addSide() {
+  const spec = $("add-side").value.trim().split(/\s+/).join(" ")
+  if (!spec) return
+  if (!allSides().includes(spec)) custom.push(spec)
+  if (!picked.includes(spec)) picked.push(spec)
+  store.set("custom", custom)
+  store.set("picked", picked)
+  $("add-side").value = ""
+  drawSides()
+  load(false)
+}
+
+// Sides are profiled one at a time and shown as they arrive. The server caches
+// them, so ticking a side that was profiled before is instant.
+async function load(fresh) {
+  const run = ++loading
+  const t = $("target").value
+  const args = $("args").value.trim()
+  const specs = allSides().filter(s => picked.includes(s))
+  data = { name: t, args: [], metrics: data ? data.metrics : [], sides: {}, order: [], sources: {} }
+  $("refresh").disabled = true
+  const failed = []
+  for (const [i, spec] of specs.entries()) {
+    status(`${fresh && !i ? "make, " : ""}profiling ${spec} (${i + 1}/${specs.length})…`)
+    try {
+      const q = `t=${encodeURIComponent(t)}&s=${encodeURIComponent(spec)}&a=${encodeURIComponent(args)}`
+      const body = await api(`/profile?${q}${fresh && !i ? "&fresh=1" : ""}`)
+      if (run !== loading) return
+      Object.assign(data, { name: body.name, args: body.args, metrics: body.metrics })
+      Object.assign(data.sources, body.sources)
+      for (const [label, side] of Object.entries(body.sides)) {
+        if (!data.order.includes(label)) data.order.push(label)
+        data.sides[label] = side
+      }
+      if (!$("metric").options.length) data.metrics.forEach((m, k) => $("metric").add(new Option(m, k)))
+      if (!$("args").value) $("args").placeholder = data.args.join(" ")
+      render()
+    } catch (e) {
+      if (run !== loading) return
+      failed.push(`${spec}: ${e.message}`)
+    }
+  }
+  if (run !== loading) return
+  $("refresh").disabled = false
+  if (!data.order.length) render()
+  if (failed.length) status(failed.join("\n"), true)
+  else status(`${data.name} ${data.args.join(" ")}`)
 }
 
 function fileCost(lines, m) {
@@ -102,53 +223,94 @@ function fmt(x, total) {
   return p >= 10 ? p.toFixed(1) + "%" : p.toFixed(2) + "%"
 }
 
+function signed(x, total) {
+  if (!x || !total) return ""
+  const p = x * 100 / total
+  return (p > 0 ? "+" : "−") + Math.abs(p).toFixed(Math.abs(p) >= 10 ? 1 : 2) + "%"
+}
+
 function render() {
   const m = +$("metric").value || 0
   const panes = $("panes")
   panes.replaceChildren()
-  for (const [side, s] of Object.entries(data.sides)) {
+  if (!data.order.length) {
+    panes.append(el("div", "empty", "No sides picked. Tick one above, or add your own."))
+    return
+  }
+  for (const label of data.order) {
+    const s = data.sides[label]
+    const base = baseline && baseline[label]
     const total = s.total[m]
     const sec = el("section")
-    const h = el("h2", "", side)
-    h.append(el("span", "total", `${s.total[m].toLocaleString()} ${data.metrics[m]}`))
+    sec.dataset.side = label
+    const h = el("h2", "", label)
+    h.append(el("span", "total", `${total.toLocaleString()} ${data.metrics[m]}`))
+    if (base) {
+      const was = base.total[m]
+      h.append(el("span", "total " + (total > was ? "up" : total < was ? "down" : ""),
+                  total === was ? "same as baseline" : `${signed(total - was, was)} vs baseline`))
+    }
     sec.append(h)
+    if (m > 0 && total * 1000 < s.total[0]) {
+      sec.append(el("div", "note", `Only ${total.toLocaleString()} ${data.metrics[m]} in total, too rare for percentages to mean much.`))
+    }
+    if (view === "asm") {
+      sec.append(assembly(label, s, m, total))
+      panes.append(sec)
+      continue
+    }
     const files = Object.keys(s.files).sort((a, b) => fileCost(s.files[b], m) - fileCost(s.files[a], m))
-    if (!files.includes(chosen[side])) chosen[side] = files[0]
+    if (!files.includes(chosen[label])) chosen[label] = files[0]
     const tabs = el("div", "tabs")
     for (const f of files) {
-      const b = el("button", f === chosen[side] ? "on" : "", `${f.split("/").pop()} ${fmt(fileCost(s.files[f], m), total)}`)
+      const b = el("button", f === chosen[label] ? "on" : "", `${f.split("/").pop()} ${fmt(fileCost(s.files[f], m), total)}`)
       b.title = f
-      b.onclick = () => { chosen[side] = f; render() }
+      b.onclick = () => { chosen[label] = f; render() }
       tabs.append(b)
     }
-    sec.append(tabs)
-    sec.append(source(s.files[chosen[side]] || {}, data.sources[chosen[side]] || [], m, total))
+    sec.insertBefore(tabs, h.nextSibling)
+    const path = chosen[label]
+    const text = (s.names && s.names[path]) || data.sources[path] || []
+    // Rows of a file without source are functions, numbered per profile, so they can't be compared.
+    const comparable = base && !path.startsWith("(")
+    sec.append(source(s.files[path] || {}, text, m, total, comparable ? { lines: base.files[path] || {}, total: base.total[m] } : null))
     panes.append(sec)
   }
 }
 
-function source(lines, text, m, total) {
-  const box = el("div", "src")
+function source(lines, text, m, total, base) {
+  const box = el("div", "src" + (base ? " delta" : ""))
+  const cost = n => (lines[n] ? lines[n].cost[m] : 0)
+  const was = n => (base && base.lines[n] ? base.lines[n].cost[m] : 0)
+  const live = n => cost(n) > 0 || was(n) > 0
   const peak = Math.max(1, ...Object.values(lines).map(e => e.cost[m]))
   const showCold = $("cold").checked
-  const count = Math.max(text.length, ...Object.keys(lines).map(Number))
+  const count = Math.max(text.length, ...Object.keys(lines).map(Number), ...(base ? Object.keys(base.lines).map(Number) : []))
   let skipped = false
-  for (let n = text.length ? 1 : 0; n <= count; n++) {
+  for (let n = 0; n <= count; n++) {
     const e = lines[n]
-    const hot = e && e.cost[m] > 0
-    if (!hot && !showCold && !near(lines, n, m)) {
+    if (n === 0 && !e && !was(0)) continue
+    // Context: lines within two of a hot one stay visible.
+    let near = false
+    for (let k = n - 2; k <= n + 2; k++) if (live(k)) near = true
+    if (!showCold && !near) {
       if (!skipped) box.append(el("div", "gap", "⋯"))
       skipped = true
       continue
     }
     skipped = false
     const row = el("div", "row" + (e ? " hot" : ""))
-    if (hot) {
-      const share = Math.sqrt(e.cost[m] / peak) * 60
-      row.style.background = `color-mix(in srgb, var(--heat) ${share.toFixed(1)}%, transparent)`
+    row.dataset.line = n
+    if (cost(n) > 0) {
+      row.style.background = `color-mix(in srgb, var(--heat) ${(Math.sqrt(cost(n) / peak) * 60).toFixed(1)}%, transparent)`
     }
-    row.append(el("span", "pct", hot ? fmt(e.cost[m], total) : ""), el("span", "num", n || "?"),
-               el("span", "", text[n - 1] ?? (n ? "" : "(no source)")))
+    row.append(el("span", "pct", fmt(cost(n), total)))
+    if (base) {
+      const diff = cost(n) - was(n)
+      row.append(el("span", "d " + (diff > 0 ? "up" : "down"), signed(diff, base.total)))
+    }
+    row.append(el("span", "num", n || ""),
+               el("span", "", n ? text[n - 1] ?? "" : "(no line: code the compiler couldn't pin to one line)"))
     if (e) row.onclick = () => toggle(row, e, m, total)
     box.append(row)
   }
@@ -156,10 +318,62 @@ function source(lines, text, m, total) {
   return box
 }
 
-// Context: lines within two of a hot one stay visible.
-function near(lines, n, m) {
-  for (let k = n - 2; k <= n + 2; k++) if (lines[k] && lines[k].cost[m] > 0) return true
-  return false
+// Every executed instruction of a side by address, under the function it's in.
+// Functions under 0.5% of the metric are left out unless cold code is shown.
+function assembly(label, s, m, total) {
+  const box = el("div", "src")
+  const rows = []
+  for (const [path, lines] of Object.entries(s.files)) {
+    for (const [n, e] of Object.entries(lines)) {
+      for (const [addr, fn, ins, cost] of e.asm) rows.push({ at: parseInt(addr, 16), addr, fn, ins, cost, path, n: +n })
+    }
+  }
+  rows.sort((a, b) => a.at - b.at)
+  const fns = new Map()
+  for (const r of rows) {
+    if (!fns.has(r.fn)) fns.set(r.fn, [])
+    fns.get(r.fn).push(r)
+  }
+  const peak = Math.max(1, ...rows.map(r => r.cost[m]))
+  const showCold = $("cold").checked
+  for (const [fn, list] of fns) {
+    const sum = list.reduce((x, r) => x + r.cost[m], 0)
+    if (!showCold && sum * 200 < total) continue
+    const head = el("div", "fnhead", fn)
+    head.append(el("span", "", fmt(sum, total)))
+    box.append(head)
+    let last = null
+    for (const r of list) {
+      if (last !== null && r.at !== last + 4) box.append(el("div", "gap", "⋯"))
+      last = r.at
+      const real = !r.path.startsWith("(")
+      const row = el("div", "ins" + (real ? " linked" : ""))
+      if (r.cost[m] > 0) {
+        row.style.background = `color-mix(in srgb, var(--heat) ${(Math.sqrt(r.cost[m] / peak) * 60).toFixed(1)}%, transparent)`
+      }
+      const loc = real ? `${r.path.split("/").pop()}:${r.n || "?"}` : r.path
+      row.append(el("span", "pct", fmt(r.cost[m], total)), el("span", "num", r.addr), el("span", "", r.ins), el("span", "loc", loc))
+      if (real) {
+        const text = data.sources[r.path]
+        row.title = r.n && text ? text[r.n - 1].trim() : "no single source line"
+        row.onclick = () => goto(label, r.path, r.n)
+      }
+      box.append(row)
+    }
+  }
+  if (!box.children.length) box.append(el("div", "empty", "Nothing above 0.5%. Show cold functions to see everything."))
+  return box
+}
+
+function goto(label, path, n) {
+  chosen[label] = path
+  setView("source")
+  const sec = [...document.querySelectorAll("section")].find(x => x.dataset.side === label)
+  const row = sec && sec.querySelector(`.row[data-line="${n}"]`)
+  if (!row) return
+  row.scrollIntoView({ block: "center" })
+  row.classList.add("flash")
+  setTimeout(() => row.classList.remove("flash"), 1500)
 }
 
 function toggle(row, e, m, total) {
@@ -174,15 +388,42 @@ function toggle(row, e, m, total) {
   row.after(box)
 }
 
+function setView(v) {
+  view = v
+  store.set("view", v)
+  $("view-source").classList.toggle("on", v === "source")
+  $("view-asm").classList.toggle("on", v === "asm")
+  $("cold-label").textContent = v === "asm" ? "show cold functions" : "show cold lines"
+  if (data) render()
+}
+
+function setBaseline(b) {
+  baseline = b
+  $("pin").textContent = b ? "clear baseline" : "pin baseline"
+  $("pin").classList.toggle("on", !!b)
+  if (data) render()
+}
+
 $("metric").onchange = $("cold").onchange = () => data && render()
-$("target").onchange = () => load(false)
+$("view-source").onclick = () => setView("source")
+$("view-asm").onclick = () => setView("asm")
+$("target").onchange = () => { $("args").value = ""; setBaseline(null); load(false) }
+$("args").onkeydown = e => { if (e.key === "Enter") load(false) }
 $("refresh").onclick = () => load(true)
-fetch("/targets").then(r => r.json()).then(ts => {
-  ts.forEach(t => $("target").add(new Option(t, t)))
+// Each load builds new side objects and rendering never changes them, so a shallow copy is enough.
+$("pin").onclick = () => setBaseline(baseline ? null : { ...data.sides })
+$("add").onclick = addSide
+$("add-side").onkeydown = e => { if (e.key === "Enter") addSide() }
+setView(view)
+api("/config").then(c => {
+  config = c
+  picked = store.get("picked", Object.keys(c.sides)).filter(s => s in c.sides || custom.includes(s))
+  drawSides()
+  c.targets.forEach(t => $("target").add(new Option(t, t)))
   const want = new URLSearchParams(location.search).get("t")
-  if (want && ts.includes(want)) $("target").value = want
+  if (want && c.targets.includes(want)) $("target").value = want
   load(false)
-})
+}).catch(e => status(e.message, true))
 </script>
 </body>
 </html>

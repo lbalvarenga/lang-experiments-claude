@@ -11,10 +11,12 @@ import tempfile
 COST = re.compile(r"(0x[0-9a-f]+|[+-]\d+|\*)((?: \d+)*)\s*$")
 
 
-def profile(cmd, sim=True):
-    """Runs cmd under Callgrind. Returns the event names and {address: [counts]}, self cost only."""
+def profile(cmd, sim=True, caches=()):
+    """Runs cmd under Callgrind. Returns the event names and {address: [counts]}, self cost only.
+
+    caches are Valgrind's --I1, --D1 and --LL options, for the geometry to simulate."""
     with tempfile.NamedTemporaryFile() as tmp:
-        flags = ["--cache-sim=yes", "--branch-sim=yes"] if sim else []
+        flags = ["--cache-sim=yes", "--branch-sim=yes", *caches] if sim else []
         p = subprocess.run(["valgrind", "--tool=callgrind", "--dump-instr=yes", "--dump-line=no", *flags,
                             f"--callgrind-out-file={tmp.name}", *map(str, cmd)], capture_output=True, text=True)
         if p.returncode:

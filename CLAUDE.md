@@ -44,7 +44,9 @@ from them.
 
 ## Inspection tools
 
-- `bench/heat.py name` gives costs by source line, LGE next to GCC `-O2 -g`. Add `--serve`
+- `bench/heat.py name` gives costs by source line, LGE next to every C variant in `run.py`.
+  `--vs SIDE` picks sides, such as `"lge -no-fuse"` or `"clang -O1"`. `parse_side` decides which
+  flags the server accepts; keep it to flags that only change code generation. Add `--serve`
   for a local page (port 8765) whose refresh button runs `make` first.
 - `bench/hot.py binary args` lists the hottest machine instructions.
 - `lgec -stats` shows what each pass changed in each function, plus totals per pass.
@@ -57,7 +59,12 @@ from them.
   with suspicion.
 - Both compilers inline nearly every benchmark into `main`/`rt_start`, so profiles by
   function say little. Use source lines instead.
-- `bench/run.py` is importable (it has a `__main__` guard) for `SIM_ARGS`, `PROGRAMS` and `sh`.
+- `bench/run.py` is importable (it has a `__main__` guard) for `SIM_ARGS`, `PROGRAMS`, `VARIANTS`
+  and `sh`. To try other flags, override `run.VARIANTS` and `run.BUILD` from a script.
+- This VM has no PMU (`/sys/bus/event_source/devices` has no `armv8_pmuv3`), so perf can't
+  count cycles here. `run.py` adds its cycles column only where it can.
+- Don't `pkill -f` with a pattern that also appears in your own command line: it kills the
+  shell running it.
 
 ## Conventions
 
