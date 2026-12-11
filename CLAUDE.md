@@ -38,6 +38,9 @@ from them.
 - Values are created through `new_value`, and inserted through `append`, `prepend` and
   `insert_before`. These are the hooks for anything every value should carry (see `src` for
   `-lines`).
+- Globals are addressed absolutely, and `.bss` starts at 0x20000000, which one `mov` builds; most
+  other addresses need a `movk` too. A global added to `lib/std.lge` shifts every program's
+  globals, and once made towers 7% slower. Check `ab.py` after touching globals in `lib/`.
 - Emission is driven by `emit_value` and `emit_terminator`. Every instruction word goes
   through `put()` in `codegen/emit/encoder.lge`. Small blocks are copied at their jump sites,
   so one block can be emitted more than once.
