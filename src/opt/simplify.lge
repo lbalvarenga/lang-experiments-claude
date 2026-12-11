@@ -12,11 +12,23 @@ fn is_rotate(a *Value, b *Value, bits int) bool {
          is_const(b.args[1]) && a.args[1].imm + b.args[1].imm == bits
 }
 
+// x + c, where x is a phi that receives it around a loop. Rewriting a use of
+// it in terms of x keeps x alive after the step, so the two can't share a
+// register and the loop's back edge needs a copy.
+fn is_step(a *Value) bool {
+  if a.op != O_ADD || !is_const(a.args[1]) || a.args[0].op != O_PHI { return false }
+  phi := a.args[0]
+  for i := 0; i < phi.args.len; i++ {
+    if resolve(phi.args[i]) == a { return true }
+  }
+  return false
+}
+
 fn simplify_add(v *Value, a *Value, b *Value) *Value {
   type := v.type
   if is_const(b) {
     if b.imm == 0 { return a }
-    if a.op == O_ADD && is_const(a.args[1]) { return make_imm(O_ADD, type, a.args[0], a.args[1].imm + b.imm) }
+    if a.op == O_ADD && is_const(a.args[1]) && !is_step(a) { return make_imm(O_ADD, type, a.args[0], a.args[1].imm + b.imm) }
     return v
   }
   if a.op == O_NEG { return make2(O_SUB, type, b, a.args[0]) }
@@ -25,10 +37,10 @@ fn simplify_add(v *Value, a *Value, b *Value) *Value {
   if a.op == O_SUB && a.args[1] == b { return a.args[0] }
   // Constants float outwards, where loads and stores can absorb them, but not
   // back into a loop from which their sum was hoisted.
-  if a.op == O_ADD && is_const(a.args[1]) && a.block.depth >= v.block.depth {
+  if a.op == O_ADD && is_const(a.args[1]) && a.block.depth >= v.block.depth && !is_step(a) {
     return make_imm(O_ADD, type, make2(O_ADD, type, a.args[0], b), a.args[1].imm)
   }
-  if b.op == O_ADD && is_const(b.args[1]) && b.block.depth >= v.block.depth {
+  if b.op == O_ADD && is_const(b.args[1]) && b.block.depth >= v.block.depth && !is_step(b) {
     return make_imm(O_ADD, type, make2(O_ADD, type, a, b.args[0]), b.args[1].imm)
   }
   return v
@@ -42,10 +54,10 @@ fn simplify_sub(v *Value, a *Value, b *Value) *Value {
   if b.op == O_NEG { return make2(O_ADD, type, a, b.args[0]) }
   if a.op == O_ADD && a.args[0] == b { return a.args[1] }
   if a.op == O_ADD && a.args[1] == b { return a.args[0] }
-  if a.op == O_ADD && is_const(a.args[1]) {
+  if a.op == O_ADD && is_const(a.args[1]) && !is_step(a) {
     return make_imm(O_ADD, type, make2(O_SUB, type, a.args[0], b), a.args[1].imm)
   }
-  if b.op == O_ADD && is_const(b.args[1]) {
+  if b.op == O_ADD && is_const(b.args[1]) && !is_step(b) {
     return make_imm(O_ADD, type, make2(O_SUB, type, a, b.args[0]), -b.args[1].imm)
   }
   return v
@@ -137,7 +149,7 @@ fn simplify_compare(v *Value, a *Value, b *Value) *Value {
       v.args[1] = a.args[1]
       return v
     }
-    if a.op == O_ADD && is_const(a.args[1]) {
+    if a.op == O_ADD && is_const(a.args[1]) && !is_step(a) {
       v.args[0] = a.args[0]
       v.args[1] = const_value(b.type, b.imm - a.args[1].imm)
       return v
