@@ -388,7 +388,7 @@ fn simplify_compare(v *Value, a *Value, b *Value) *Value {
     return v
   }
   if b.imm == 0 {
-    if v.cond == C_LO { return b }
+    if v.cond == C_LO { return const_value(MW, 0) }
     if v.cond == C_HS { return const_value(MW, 1) }
     if max_bits(a, 4) < type_bits(a.type) {
       if v.cond == C_LT { return const_value(MW, 0) }

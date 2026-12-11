@@ -1,0 +1,119 @@
+// Shapes of code that earlier versions of the compiler got wrong, or that a
+// pass only meets rarely.
+
+var A [100]int
+var B [100]int
+var C [100]int
+var S [100]i32
+var M [8][100]i32
+var D [100]i32
+
+// The same negative constant, once 32 and once 64 bits wide.
+fn both_widths(x i32, y int, n int) int {
+  t := y
+  for i := 0; i < n; i++ {
+    x = x * -16383 + 1
+    t = t * -16383 + x as int
+  }
+  return t
+}
+
+// A vectorized multiplication that turns into shifts and adds.
+fn scaled(n int) {
+  for i := 0; i < n; i++ { B[i] = A[i] * 40 }
+}
+
+// Invariant and varying terms in one vector sum.
+fn offsets(n int, x int, y int) {
+  for i := 0; i < n; i++ { C[i] = x + (y + A[i]) ^ B[i] }
+}
+
+fn scaled_sums(n int, x int) {
+  for i := 0; i < n; i++ { C[i] = C[i] - (A[i] + x << 3) }
+}
+
+// An outer loop widened around a scalar inner one, with a remainder.
+fn columns(n int, x i32) i32 {
+  sum := 5 as i32
+  for i := 0; i < n; i++ {
+    acc := x
+    for k := 0; k < 8; k++ { acc += M[k][i] * S[k] }
+    D[i] = acc
+    sum += S[i]
+  }
+  return sum
+}
+
+// Comparisons against negative 32-bit constants.
+fn negative_compare(x u32, y i32) int {
+  n := 0
+  if ~x != 4294967295 { n += 1 }
+  if ~x == 4294967295 { n += 2 }
+  if y >= -2147483647 - 1 { n += 4 }
+  return n
+}
+
+var P [128]u32
+var Q [128]u32
+var R [128]u32
+
+// Called twice with a call in between, the vector of 92s stays live across it.
+fn shifted(low int, high int) {
+  for i := low; i < high; i++ {
+    R[i + 9] = (P[i + 24] << 2) - 92
+    Q[i + 5] = P[i + 9] << 29 >> 4
+  }
+}
+
+fn split(s str, at int, out *str) str {
+  *out = s[at:]
+  return s[:at]
+}
+
+fn pick(c bool, a str, b str) str {
+  if c { return a }
+  return split(b, 2, &a)
+}
+
+fn show(x int) {
+  print_int(x)
+  print("\n")
+}
+
+fn hash(xs []int) int {
+  h := 7
+  for i := 0; i < xs.len; i++ { h = h * 31 + xs[i] }
+  return h
+}
+
+fn main(args []str) int {
+  for i := 0; i < 100; i++ {
+    A[i] = i * i - 50 * i
+    S[i] = (i * 37 % 19 - 9) as i32
+    for k := 0; k < 8; k++ { M[k][i] = (i * k % 13 - 4) as i32 }
+  }
+  show(both_widths(3, 4, 9 + args.len))
+  for n := 0; n < 100; n += 33 {
+    scaled(n)
+    offsets(n, 11 * n, n - 5)
+    show(hash(C[:]))
+    scaled_sums(n, n * 3)
+    show(hash(B[:]) ^ hash(C[:]))
+    show(columns(n, n as i32) as int)
+    h := 0
+    for i := 0; i < 100; i++ { h = h * 31 + D[i] as int }
+    show(h)
+  }
+  for i := 0; i < 128; i++ { P[i] = (i * 7919) as u32 }
+  shifted(3, 57)
+  print("between\n")
+  shifted(0, 60 + args.len)
+  t := 0
+  for i := 0; i < 128; i++ { t = t * 31 + (Q[i] ^ R[i]) as int }
+  show(t)
+  show(negative_compare(0, 5) * 10 + negative_compare(7, -5))
+  print(pick(args.len > 5, "left", "right"))
+  print(pick(args.len < 5, "left", "right"))
+  print("\n")
+  return 0
+}

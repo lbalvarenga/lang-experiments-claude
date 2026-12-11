@@ -245,7 +245,9 @@ fn thread_jumps(f *Func) {
     if remove_decided(f) { cleanup_cfg(f) }
     if !thread_once(f, &budget) { break }
     compute_order(f)
+    verify(f, "thread_once")
     promote(f)
+    verify(f, "promote")
     simplify_func(f)
   }
 }

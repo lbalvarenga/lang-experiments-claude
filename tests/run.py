@@ -64,12 +64,21 @@ src, exe = OUT / "t.lge", OUT / "t"
 
 for test in sorted((ROOT / "tests").glob("*.lge")):
     want = test.with_suffix(".out").read_text()
-    for flags in ([], ["-check"], ["-no-fuse"], ["-few-regs"]):
+    for flags in (["-verify"], ["-verify", "-check"], ["-verify", "-no-fuse"], ["-verify", "-few-regs"]):
         built = run(LGEC, *flags, "-o", exe, *LIB, test)
         check(test.name, built.returncode == 0, built.stderr)
         if built.returncode == 0:
             got = run(exe)
             check(f"{test.name} {flags}", got.returncode == 0 and got.stdout == want, "wrong output")
+
+# Verifying must not change what comes out.
+for program in [*sorted((ROOT / "bench/programs").glob("*.lge")), *sorted((ROOT / "tests").glob("*.lge"))]:
+    outputs = []
+    for flags in ([], ["-verify"]):
+        built = run(LGEC, *flags, "-o", exe, *LIB, program)
+        check(f"{program.name} {flags}", built.returncode == 0, built.stderr)
+        outputs.append(exe.read_bytes())
+    check(program.name, outputs[0] == outputs[1], "-verify changes the output")
 
 for text, message in ERRORS:
     src.write_text(text)

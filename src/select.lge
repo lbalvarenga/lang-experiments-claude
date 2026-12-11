@@ -608,8 +608,8 @@ fn select_func(f *Func) {
     }
   }
   remove_dead(f)
-  count_uses(f)
   place_constants(f)
+  count_uses(f)
 }
 
 // ---- Constants ----

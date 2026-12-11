@@ -32,10 +32,29 @@ is the place to look: it contains the new optimizer but was compiled by the simp
 | `select` | Folding into AArch64 operand forms, placement of constants |
 | `regalloc` | Liveness, phi coalescing, block frequencies, priority-based register assignment |
 | `split` | Live-range splitting around the allocator |
+| `verify` | Consistency checks between passes, with `-verify` |
 | `emit`, `elf` | Encoding, shrink-wrapped frames, copying of small blocks, the executable |
 
 `main.lge` has the order the passes run in. `lgec -dump name` prints a function's IR after
 optimization and again after instruction selection.
+
+## Verification
+
+`lgec -verify` checks the IR after every pass and, when something is off, dumps the function
+and names the pass that did it. It checks that
+
+- blocks agree about their edges, and the cached dominator tree is the real one,
+- every operand is defined on every path to its use, and phis match their predecessors,
+- operand counts, types and immediates are ones the instruction has,
+- after allocation, use counts are right, no two live values share a place, and nothing lives
+  in a register that a call overwrites.
+
+The verifier computes dominance itself and writes only to fields of its own, so the output is
+the same with and without it. It can't see well-formed IR that computes the wrong thing. That's
+what the fuzzer is for, and the fuzzer always verifies. `tests/mutants.py` breaks passes on
+purpose and expects the right one to be blamed.
+
+A new pass needs a `verify(f, "name")` after it in `main.lge`.
 
 ## Choices worth knowing
 

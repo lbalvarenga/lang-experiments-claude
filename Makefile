@@ -24,6 +24,7 @@ build/lgec: build/stage3
 
 test: build/lgec
 	python3 tests/run.py
+	python3 tests/mutants.py
 	python3 tests/fuzz.py 1000
 
 bench: build/lgec

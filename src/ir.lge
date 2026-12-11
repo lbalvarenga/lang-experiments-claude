@@ -58,6 +58,10 @@ struct Value {
   // Scratch for whichever pass is running.
   link *Value
   mark int
+  // The verifier's own.
+  seen int
+  place int
+  v_uses int
   // Register allocation.
   web *Web
   off int    // O_SLOT: place in the frame
@@ -92,6 +96,14 @@ struct Block {
   dom_first *Block
   dom_next *Block
   frontier Blocks
+  // The verifier's own.
+  seen int
+  v_order int
+  v_in int
+  v_out int
+  v_idom *Block
+  v_child *Block
+  v_sibling *Block
   consts *Value
   avail *Value
   dom_in int

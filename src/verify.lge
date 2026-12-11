@@ -1,0 +1,605 @@
+// Consistency checks on the IR, run after every pass with -verify. They only
+// touch fields of their own, so turning them on can't change the output.
+
+enum { STAGE_GENERIC, STAGE_SELECTED, STAGE_ALLOCATED }
+
+var opt_verify bool
+var verify_mark int
+var verify_clock int
+var verify_pass str
+var verify_stage int
+
+fn broken(b *Block, v *Value, what str) {
+  flush(&stdout)
+  dump_func(F, "as the pass left it")
+  flush(&stdout)
+  put_str(&stderr, "internal error: ")
+  put_str(&stderr, verify_pass)
+  put_str(&stderr, " broke ")
+  put_str(&stderr, F.name.s)
+  put_str(&stderr, ": ")
+  put_str(&stderr, what)
+  if b != nil {
+    put_str(&stderr, ", in b")
+    put_int(&stderr, b.id)
+  }
+  if v != nil {
+    put_str(&stderr, ", at v")
+    put_int(&stderr, v.id)
+    put_byte(&stderr, ' ')
+    put_str(&stderr, op_name(v.op))
+  }
+  put_byte(&stderr, '\n')
+  exit(70)
+}
+
+// ---- Shape of the graph ----
+
+fn count_block(l *Blocks, b *Block) int {
+  n := 0
+  for i := 0; i < l.n; i++ {
+    if l.at[i] == b { n++ }
+  }
+  return n
+}
+
+fn verify_exit(b *Block) {
+  succs := -1
+  low := 0
+  high := 0
+  switch b.kind {
+  case B_JUMP: succs = 1
+  case B_BRANCH:
+    succs = 2
+    low = 1
+    high = 1
+    if verify_stage != STAGE_GENERIC { high = 4 }
+  case B_SWITCH:
+    low = 1
+    high = 1
+    if b.succs.n == 0 { broken(b, nil, "switch without a default") }
+    for i := 0; i < b.table.len; i++ {
+      if b.table[i] < 0 || b.table[i] >= b.succs.n { broken(b, nil, "switch table points nowhere") }
+    }
+  case B_RET:
+    succs = 0
+    if F.ret.kind != TY_VOID { low = type_words(F.ret) }
+    high = low
+  case B_TRAP:
+    succs = 0
+    high = b.ctl.len
+  }
+  if succs >= 0 && b.succs.n != succs { broken(b, nil, "wrong number of successors") }
+  if b.ctl.len < low || b.ctl.len > high { broken(b, nil, "wrong number of control operands") }
+}
+
+fn verify_graph(f *Func) {
+  verify_mark++
+  if f.blocks.n == 0 || f.blocks.at[0] != f.entry { broken(nil, nil, "the entry isn't the first block") }
+  if f.entry.preds.n != 0 { broken(f.entry, nil, "the entry has predecessors") }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if b.seen == verify_mark { broken(b, nil, "block is listed twice") }
+    b.seen = verify_mark
+    b.v_idom = nil
+  }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    verify_exit(b)
+    for j := 0; j < b.succs.n; j++ {
+      s := b.succs.at[j]
+      if s.seen != verify_mark { broken(b, nil, "successor isn't in the function") }
+      if count_block(&b.succs, s) != count_block(&s.preds, b) {
+        broken(b, nil, "successor doesn't agree about the edge")
+      }
+    }
+    for j := 0; j < b.preds.n; j++ {
+      p := b.preds.at[j]
+      if p.seen != verify_mark { broken(b, nil, "predecessor isn't in the function") }
+      if count_block(&p.succs, b) == 0 { broken(b, nil, "predecessor doesn't lead here") }
+    }
+  }
+}
+
+// ---- Dominance, computed separately from the passes ----
+
+fn verify_visit(b *Block, post *Blocks) {
+  b.seen = verify_mark
+  for i := 0; i < b.succs.n; i++ {
+    if b.succs.at[i].seen != verify_mark { verify_visit(b.succs.at[i], post) }
+  }
+  b.v_order = post.n
+  push_block(post, b)
+}
+
+fn verify_number(b *Block) {
+  verify_clock++
+  b.v_in = verify_clock
+  for c := b.v_child; c != nil; c = c.v_sibling { verify_number(c) }
+  b.v_out = verify_clock
+}
+
+fn really_dominates(a *Block, b *Block) bool { return a.v_in <= b.v_in && b.v_in <= a.v_out }
+
+fn verify_dominance(f *Func) {
+  verify_mark++
+  var post Blocks
+  verify_visit(f.entry, &post)
+  if post.n != f.blocks.n { broken(nil, nil, "an unreachable block is still listed") }
+  f.entry.v_idom = f.entry
+  changed := true
+  for changed {
+    changed = false
+    for i := post.n - 2; i >= 0; i-- {
+      b := post.at[i]
+      d := nil as *Block
+      for j := 0; j < b.preds.n; j++ {
+        p := b.preds.at[j]
+        if p.v_idom == nil { continue }
+        if d == nil { d = p }
+        // Postorder numbers grow towards the entry.
+        for p != d {
+          for p.v_order < d.v_order { p = p.v_idom }
+          for d.v_order < p.v_order { d = d.v_idom }
+        }
+      }
+      if b.v_idom != d {
+        b.v_idom = d
+        changed = true
+      }
+    }
+  }
+  for i := 0; i < post.n; i++ { post.at[i].v_child = nil }
+  for i := 0; i < post.n - 1; i++ {
+    b := post.at[i]
+    b.v_sibling = b.v_idom.v_child
+    b.v_idom.v_child = b
+  }
+  verify_clock = 0
+  verify_number(f.entry)
+  for i := 0; i < post.n - 1; i++ {
+    b := post.at[i]
+    if b.idom != b.v_idom { broken(b, nil, "the dominator tree is out of date") }
+    if !dominates(b.v_idom, b) || dominates(b, b.v_idom) { broken(b, nil, "the dominator numbering is out of date") }
+  }
+}
+
+// ---- Values ----
+
+// Numbers the values and checks how they're linked together.
+fn verify_lists(f *Func) {
+  place := 0
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    before := nil as *Value
+    past_phis := false
+    for v := b.first; v != nil; v = v.next {
+      if v.seen == verify_mark { broken(b, v, "value is listed twice") }
+      if v.prev != before || v.block != b { broken(b, v, "value is linked wrongly") }
+      v.seen = verify_mark
+      place++
+      v.place = place
+      v.v_uses = 0
+      switch v.op {
+      case O_COPY: broken(b, v, "copy was left behind")
+      case O_PHI:
+        if past_phis { broken(b, v, "phi follows another instruction") }
+        if v.args.len != b.preds.n { broken(b, v, "phi doesn't match the predecessors") }
+      case O_PARAM, O_SLOT: if b != f.entry { broken(b, v, "belongs in the entry") }
+      case O_RES2:
+        if before == nil || before.op != O_CALL || resolve(v.args[0]) != before {
+          broken(b, v, "isn't right after its call")
+        }
+      }
+      if v.op != O_PHI { past_phis = true }
+      before = v
+    }
+    if b.last != before { broken(b, before, "the block ends elsewhere") }
+  }
+}
+
+// Follows copies, checks that a exists and returns it.
+fn verify_ref(b *Block, v *Value, a *Value) *Value {
+  if a == nil { broken(b, v, "operand is missing") }
+  for n := 0; a.op == O_COPY; n++ {
+    if n > 100000 || a.args.len != 1 || a.args[0] == nil { broken(b, v, "operand is a broken copy") }
+    a = a.args[0]
+  }
+  a.v_uses++
+  if a.op == O_CONST || a.op == O_FCONST {
+    if a.block == nil { return a }
+  }
+  if a.seen != verify_mark { broken(b, v, "operand was removed") }
+  return a
+}
+
+fn verify_order(f *Func) {
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; v = v.next {
+      for j := 0; j < v.args.len; j++ {
+        a := verify_ref(b, v, v.args[j])
+        if a.block == nil { continue }
+        ok := a.block == b && a.place < v.place || a.block != b && really_dominates(a.block, b)
+        if v.op == O_PHI { ok = really_dominates(a.block, b.preds.at[j]) }
+        if !ok { broken(b, v, "operand isn't defined on every path here") }
+      }
+    }
+    for j := 0; j < b.ctl.len; j++ {
+      a := verify_ref(b, nil, b.ctl[j])
+      if a.block != nil && !really_dominates(a.block, b) { broken(b, a, "control operand isn't defined on every path") }
+    }
+  }
+}
+
+// ---- Operand counts and types ----
+
+fn is_int_type(t int) bool { return t == MW || t == MX }
+
+// Whether an operand of type `has` can be read as `want`. Selection lets
+// 64-bit instructions read an MW directly, since its upper half is zero, and
+// 32-bit ones ignore the upper half of an MX.
+fn type_fits(a *Value, want int) bool {
+  if a.type == want { return !(want == MX && a.type != MX) }
+  if verify_stage == STAGE_GENERIC || !is_int_type(want) || !is_int_type(a.type) { return false }
+  // As an MW this constant's upper half isn't the sign extension it stands for.
+  return !(want == MX && a.op == O_CONST && a.imm < 0)
+}
+
+fn want_args(v *Value, low int, high int) {
+  if v.args.len < low || v.args.len > high { broken(v.block, v, "wrong number of operands") }
+}
+
+fn want_type(v *Value, i int, type int) {
+  if i < v.args.len && !type_fits(resolve(v.args[i]), type) { broken(v.block, v, "operand has the wrong type") }
+}
+
+fn want_all(v *Value, type int) {
+  for i := 0; i < v.args.len; i++ { want_type(v, i, type) }
+}
+
+fn want_result(v *Value, ok bool) {
+  if !ok { broken(v.block, v, "result has the wrong type") }
+}
+
+fn want_imm(v *Value, ok bool) {
+  if !ok { broken(v.block, v, "immediate can't be encoded") }
+}
+
+fn lane_bits(lane int) int {
+  if lane == L_F { return 64 }
+  return 8 << lane
+}
+
+fn verify_vector(v *Value) {
+  switch v.op {
+  case O_VDUP:
+    want_args(v, 1, 1)
+    a := resolve(v.args[0])
+    if v.lane == L_F && a.type != MD && !is_const_of(a, 0) || v.lane != L_F && !is_int_type(a.type) {
+      broken(v.block, v, "lane doesn't match the operand")
+    }
+    return
+  case O_LOAD:
+    verify_access(v, 1)
+    return
+  case O_SHL, O_SHR, O_SAR:
+    want_args(v, 1, 1)
+    want_imm(v, v.imm > 0 && v.imm < lane_bits(v.lane))
+  case O_PHI, O_MOVE: {}
+  case O_NEG, O_FNEG, O_FABS, O_FSQRT: want_args(v, 1, 1)
+  case O_MADD, O_FMADD, O_FMSUB:
+    want_args(v, 3, 3)
+    if v.sh != 0 || v.amt != 0 { broken(v.block, v, "vectors have no operand modifiers") }
+  case O_ADD, O_SUB, O_MUL, O_AND, O_OR, O_XOR, O_FADD, O_FSUB, O_FMUL, O_FDIV: want_args(v, 2, 2)
+  default: broken(v.block, v, "no such vector operation")
+  }
+  want_all(v, MQ)
+  if v.op == O_PHI || v.op == O_MOVE { return }
+  if (v.op >= O_FADD && v.op <= O_FSQRT || v.op == O_FMADD || v.op == O_FMSUB) != (v.lane == L_F) {
+    broken(v.block, v, "wrong kind of lanes")
+  }
+  for i := 0; i < v.args.len; i++ {
+    a := resolve(v.args[i])
+    if a.op != O_PHI && a.op != O_MOVE && a.op != O_LOAD && lane_bits(a.lane) != lane_bits(v.lane) {
+      broken(v.block, v, "operand has lanes of another size")
+    }
+  }
+}
+
+fn memory_type(mem int) int {
+  switch mem {
+  case M_64, M_SW: return MX
+  case M_D: return MD
+  case M_Q: return MQ
+  }
+  return MW
+}
+
+// `fixed` operands come before a possible index register.
+fn verify_access(v *Value, fixed int) {
+  high := fixed
+  if verify_stage != STAGE_GENERIC { high++ }
+  want_args(v, fixed, high)
+  want_type(v, fixed - 1, MX)
+  if v.op == O_LOAD { want_result(v, v.type == memory_type(v.mem)) } else { want_type(v, 0, memory_type(v.mem)) }
+  if verify_stage == STAGE_GENERIC { return }
+  size := mem_size(v.mem)
+  if v.args.len > fixed {
+    if v.sh != SH_SXTW { want_type(v, fixed, MX) }
+    want_imm(v, v.imm == 0 && (v.amt == 0 || v.amt == log2(size)))
+  } else if resolve(v.args[fixed - 1]).op != O_SLOT {
+    want_imm(v, fits_offset(v.imm, size))
+  }
+}
+
+fn verify_call(v *Value) {
+  f := v.func
+  if f == nil { broken(v.block, v, "call to nothing") }
+  want_args(v, f.words, f.words)
+  want_result(v, v.type == machine_type(f.ret))
+  word := 0
+  for i := 0; i < f.params.len; i++ {
+    t := f.params[i]
+    if t.kind == TY_SLICE {
+      want_type(v, word, MX)
+      want_type(v, word + 1, MX)
+    } else {
+      // The callee relies on the upper half of an MW being zero.
+      want_type(v, word, machine_type(t))
+      if machine_type(t) == MW && resolve(v.args[word]).type != MW { broken(v.block, v, "upper half isn't clean") }
+    }
+    word += type_words(t)
+  }
+}
+
+// Arithmetic whose last operand may be an immediate or carry a shift.
+fn verify_arith(v *Value) {
+  low := 2
+  if verify_stage != STAGE_GENERIC { low = 1 }
+  want_args(v, low, 2)
+  want_result(v, is_int_type(v.type))
+  want_type(v, 0, v.type)
+  if v.sh != SH_SXTW { want_type(v, 1, v.type) }
+  bits := type_bits(v.type)
+  if v.amt != 0 { want_imm(v, v.args.len == 2 && v.amt > 0 && v.amt < bits) }
+  if v.args.len == 2 { return }
+  switch v.op {
+  case O_ADD, O_SUB: want_imm(v, fits_arith(v.imm))
+  case O_AND, O_OR, O_XOR: want_imm(v, encode_mask(v.imm, bits) >= 0)
+  case O_SHL, O_SHR, O_SAR, O_ROR: want_imm(v, v.imm >= 0 && v.imm < bits)
+  default: broken(v.block, v, "has no immediate form")
+  }
+}
+
+fn verify_compare(v *Value, first int) {
+  type := MW
+  if v.wide { type = MX }
+  if v.test == BR_FCMP || v.op == O_FCMP { type = MD }
+  for i := first; i < v.args.len; i++ { want_type(v, i, type) }
+  if v.args.len == first + 1 && type != MD {
+    bits := 32
+    if v.wide { bits = 64 }
+    if v.test == BR_TST { want_imm(v, encode_mask(v.imm, bits) >= 0) } else { want_imm(v, fits_compare(v.imm)) }
+  }
+}
+
+fn verify_types(v *Value) {
+  if v.op >= O_MADD && v.op <= O_MOVE && verify_stage == STAGE_GENERIC {
+    broken(v.block, v, "only exists after selection")
+  }
+  if v.type == MQ {
+    verify_vector(v)
+    return
+  }
+  switch v.op {
+  case O_PHI:
+    want_result(v, v.type != MV)
+    want_all(v, v.type)
+    for i := 0; i < v.args.len; i++ {
+      if v.type == MW && resolve(v.args[i]).type != MW { broken(v.block, v, "upper half isn't clean") }
+    }
+  case O_MOVE:
+    want_args(v, 1, 1)
+    if v.type != resolve(v.args[0]).type { broken(v.block, v, "move changes the type") }
+  case O_ADD, O_SUB, O_AND, O_OR, O_XOR, O_SHL, O_SHR, O_SAR, O_ROR: verify_arith(v)
+  case O_MUL, O_SDIV, O_UDIV, O_SREM, O_UREM, O_MULHU, O_MULHS, O_BIC, O_ORN:
+    want_args(v, 2, 2)
+    want_result(v, is_int_type(v.type) && (v.type == MX || v.op != O_MULHU && v.op != O_MULHS))
+    want_all(v, v.type)
+  case O_MADD, O_MSUB:
+    want_args(v, 3, 3)
+    want_result(v, is_int_type(v.type))
+    want_all(v, v.type)
+  case O_NEG, O_NOT, O_UBFX:
+    want_args(v, 1, 1)
+    want_result(v, is_int_type(v.type))
+    want_all(v, v.type)
+    if v.op == O_UBFX { want_imm(v, v.imm >= 0 && v.amt > 0 && v.imm + v.amt <= type_bits(v.type)) }
+  case O_CLZ, O_RBIT:
+    want_args(v, 1, 1)
+    want_result(v, v.type == MX)
+    want_all(v, MX)
+  case O_SEXT:
+    want_args(v, 1, 1)
+    want_all(v, MW)
+    want_result(v, v.type == MX && v.imm == 32 || v.type == MW && (v.imm == 8 || v.imm == 16))
+  case O_ZEXT32:
+    want_args(v, 1, 1)
+    want_all(v, MW)
+    want_result(v, v.type == MX)
+  case O_TRUNC:
+    want_args(v, 1, 1)
+    want_all(v, MX)
+    want_result(v, v.type == MW)
+  case O_ICMP, O_FCMP:
+    low := 2
+    if v.op == O_ICMP && verify_stage != STAGE_GENERIC { low = 1 }
+    want_args(v, low, 2)
+    want_result(v, v.type == MW)
+    verify_compare(v, 0)
+  case O_SELECT:
+    want_args(v, 3, 3)
+    want_type(v, 0, MW)
+    want_type(v, 1, v.type)
+    want_type(v, 2, v.type)
+  case O_CSEL:
+    want_args(v, 3, 4)
+    want_type(v, 0, v.type)
+    want_type(v, 1, v.type)
+    verify_compare(v, 2)
+  case O_FADD, O_FSUB, O_FMUL, O_FDIV:
+    want_args(v, 2, 2)
+    want_result(v, v.type == MD)
+    want_all(v, MD)
+  case O_FNEG, O_FABS, O_FSQRT:
+    want_args(v, 1, 1)
+    want_result(v, v.type == MD)
+    want_all(v, MD)
+  case O_FMADD, O_FMSUB, O_FNMSUB:
+    want_args(v, 3, 3)
+    want_result(v, v.type == MD)
+    want_all(v, MD)
+  case O_ITOF, O_UTOF:
+    want_args(v, 1, 1)
+    want_result(v, v.type == MD)
+    if v.wide { want_all(v, MX) } else { want_all(v, MW) }
+  case O_FTOI, O_FTOU:
+    want_args(v, 1, 1)
+    want_result(v, v.wide && v.type == MX || !v.wide && v.type == MW)
+    want_all(v, MD)
+  case O_FBITS:
+    want_args(v, 1, 1)
+    want_result(v, v.type == MX)
+    want_all(v, MD)
+  case O_BITSF:
+    want_args(v, 1, 1)
+    want_result(v, v.type == MD)
+    want_all(v, MX)
+  case O_VSUM:
+    want_args(v, 1, 1)
+    want_all(v, MQ)
+    want_result(v, v.lane == L_S && v.type == MW || v.lane == L_D && v.type == MX)
+  case O_LOAD: verify_access(v, 1)
+  case O_STORE: verify_access(v, 2)
+  case O_CALL: verify_call(v)
+  case O_SYSCALL:
+    want_args(v, 7, 7)
+    want_all(v, MX)
+  case O_CONST, O_FCONST, O_PARAM, O_SLOT: want_args(v, 0, 0)
+  case O_RES2: want_result(v, v.type == MX && resolve(v.args[0]).func.ret.kind == TY_SLICE)
+  default: broken(v.block, v, "no such operation")
+  }
+}
+
+fn verify_return(b *Block) {
+  for j := 0; j < b.ctl.len; j++ {
+    type := MX
+    if j == 0 && F.ret.kind != TY_SLICE { type = machine_type(F.ret) }
+    a := resolve(b.ctl[j])
+    if !type_fits(a, type) || type == MW && a.type != MW { broken(b, a, "returns the wrong type") }
+  }
+}
+
+// ---- Register allocation ----
+
+var holder []*Value   // the live value in each register and frame slot
+
+fn hold(b *Block, v *Value) {
+  w := web_of(v)
+  if w.reg < 0 && w.remat != nil { return }
+  at := location(w)
+  n := 1
+  if w.quad && w.reg < 0 { n = 2 }
+  for i := 0; i < n; i++ {
+    if holder[at + i] != nil && holder[at + i] != v { broken(b, v, "shares its place with another live value") }
+    holder[at + i] = v
+  }
+}
+
+// Takes v out where it's defined. Anything else there is about to be lost.
+fn let_go(b *Block, v *Value) {
+  w := web_of(v)
+  if w == nil || w.reg < 0 && w.remat != nil || v.uses == 0 { return }
+  at := location(w)
+  n := 1
+  if w.quad && w.reg < 0 { n = 2 }
+  for i := 0; i < n; i++ {
+    if holder[at + i] != nil && holder[at + i] != v { broken(b, v, "overwrites a live value") }
+    holder[at + i] = nil
+  }
+}
+
+fn verify_clobbers(b *Block, v *Value) {
+  lost := visit_call_args(v, 0) | 1
+  if v.op == O_CALL { lost |= callee_clobbers(v.func) }
+  if v.op == O_CALL && v.type == MD { lost |= 1 << 32 }
+  for r := 0; r < 64; r++ {
+    x := holder[r]
+    if x == nil { continue }
+    if lost >> r & 1 != 0 { broken(b, x, "lives in a register that a call overwrites") }
+    if x.type == MQ && v.op == O_CALL && r >= 40 && r < 48 { broken(b, x, "callees only save half of its register") }
+  }
+}
+
+fn verify_allocation(f *Func) {
+  count := 0
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next {
+      if v.id != count { broken(v.block, v, "numbering is out of date") }
+      count++
+      if v.uses != v.v_uses { broken(v.block, v, "use count is wrong") }
+    }
+  }
+  values := make(&pass_arena, *Value, count)
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next { values[v.id] = v }
+  }
+  sets := compute_liveness(f, count)
+  holder = make(&pass_arena, *Value, LOC_SLOT + frame_slots + 1)
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for k := 0; k < holder.len; k++ { holder[k] = nil }
+    out := sets[i].live_out
+    for w := 0; w < out.len; w++ {
+      for bits := out[w]; bits != 0; bits &= bits - 1 { hold(b, values[w * 64 + ctz(bits)]) }
+    }
+    for j := 0; j < b.ctl.len; j++ {
+      if b.ctl[j].block != nil { hold(b, b.ctl[j]) }
+    }
+    for v := b.last; v != nil; v = v.prev {
+      if v.type != MV { let_go(b, v) }
+      if v.op == O_CALL || v.op == O_SYSCALL { verify_clobbers(b, v) }
+      if v.op == O_PHI || v.op == O_RES2 { continue }
+      for j := 0; j < v.args.len; j++ {
+        if in_register(v, j) { hold(b, v.args[j]) }
+      }
+    }
+  }
+}
+
+// ---- Driver ----
+
+fn verify_func(f *Func, pass str, stage int) {
+  if !opt_verify { return }
+  saved := F
+  F = f
+  verify_pass = pass
+  verify_stage = stage
+  verify_graph(f)
+  verify_dominance(f)
+  verify_lists(f)
+  verify_order(f)
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; v = v.next { verify_types(v) }
+    if b.kind == B_RET { verify_return(b) }
+    if b.kind == B_BRANCH && stage == STAGE_GENERIC && resolve(b.ctl[0]).type != MW {
+      broken(b, nil, "condition isn't a bool")
+    }
+  }
+  if stage == STAGE_ALLOCATED { verify_allocation(f) }
+  F = saved
+}
+
+fn verify(f *Func, pass str) { verify_func(f, pass, STAGE_GENERIC) }

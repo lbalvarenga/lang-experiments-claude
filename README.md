@@ -29,7 +29,8 @@ Needs an AArch64 Linux machine with GCC, make and Python 3. The benchmarks also 
     build/lgec -o hello lib/std.lge hello.lge
 
 `lgec -check` adds bounds checks, `-no-fuse` keeps multiplications and additions separate,
-`-few-regs` stresses the register allocator, and `-dump name` prints a function's IR.
+`-few-regs` stresses the register allocator, `-verify` checks the IR after every pass, and
+`-dump name` prints a function's IR.
 
 ## Layout
 
