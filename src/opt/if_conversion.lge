@@ -1,0 +1,132 @@
+// Turns small conditionals into selects.
+
+const MAX_SPECULATED = 3
+const MAX_SELECTS = 2
+
+fn can_speculate(b *Block, from *Block, join *Block) bool {
+  if b.preds.n != 1 || b.preds.at[0] != from || b.kind != B_JUMP || b.succs.at[0] != join { return false }
+  n := 0
+  for v := b.first; v != nil; v = v.next {
+    if !is_pure(v) || is_slow(v.op) { return false }
+    n++
+  }
+  return n <= MAX_SPECULATED
+}
+
+fn speculate(b *Block, into *Block) {
+  for b.first != nil {
+    v := b.first
+    unlink(v)
+    append(into, v)
+  }
+}
+
+fn convert_if(b *Block) bool {
+  if b.kind != B_BRANCH { return false }
+  yes := b.succs.at[0]
+  no := b.succs.at[1]
+  join := no
+  if yes.kind == B_JUMP && yes.succs.at[0] != no || yes.kind != B_JUMP {
+    join = yes
+    if no.kind != B_JUMP { return false }
+    if no.succs.at[0] != yes {
+      if yes.kind != B_JUMP || yes.succs.at[0] != no.succs.at[0] { return false }
+      join = no.succs.at[0]
+    }
+  }
+  if yes != join && !can_speculate(yes, b, join) { return false }
+  if no != join && !can_speculate(no, b, join) { return false }
+  if join == b { return false }
+  from_yes := b
+  from_no := b
+  if yes != join { from_yes = yes }
+  if no != join { from_no = no }
+  i := pred_index(join, from_yes)
+  j := pred_index(join, from_no)
+  if i == j { return false }
+  selects := 0
+  for v := join.first; v != nil && v.op == O_PHI; v = v.next {
+    if resolve(v.args[i]) != resolve(v.args[j]) { selects++ }
+  }
+  if selects == 0 || selects > MAX_SELECTS { return false }
+
+  if yes != join { speculate(yes, b) }
+  if no != join { speculate(no, b) }
+  c := resolve(b.ctl[0])
+  for v := join.first; v != nil && v.op == O_PHI; v = v.next {
+    x := resolve(v.args[i])
+    y := resolve(v.args[j])
+    if x == y { continue }
+    v.args[i] = append(b, value3(O_SELECT, v.type, c, x, y))
+  }
+  remove_pred(join, j)
+  k := i
+  if j < i { k = i - 1 }
+  join.preds.at[k] = b
+  b.kind = B_JUMP
+  b.ctl = b.ctl[0:0]
+  b.succs.n = 1
+  b.succs.at[0] = join
+  if yes != join { drop_block(yes) }
+  if no != join { drop_block(no) }
+  return true
+}
+
+fn drop_block(b *Block) {
+  b.preds.n = 0
+  b.succs.n = 0
+  b.kind = B_TRAP
+}
+
+fn convert_ifs(f *Func) {
+  F = f
+  any := false
+  // Inner conditionals first, so that the outer ones can follow.
+  for i := f.blocks.n - 1; i >= 0; i-- {
+    if convert_if(f.blocks.at[i]) { any = true }
+  }
+  if any {
+    compute_order(f)
+    cleanup_cfg(f)
+  }
+}
+
+// ---- Stores in both arms ----
+
+// The last thing in b that touches memory, when it's a store.
+fn last_store(b *Block) *Value {
+  for v := b.last; v != nil; v = v.prev {
+    if v.op == O_STORE { return v }
+    if v.op == O_LOAD || has_effect(v) { return nil }
+  }
+  return nil
+}
+
+// When both arms of a conditional end by storing to the same place, stores
+// once after they meet. That often leaves nothing but a select.
+fn sink_stores(f *Func) {
+  F = f
+  for i := 0; i < f.blocks.n; i++ {
+    j := f.blocks.at[i]
+    if j.preds.n != 2 || j.preds.at[0] == j.preds.at[1] { continue }
+    if j.preds.at[0].kind != B_JUMP || j.preds.at[1].kind != B_JUMP { continue }
+    if dominates(j, j.preds.at[0]) || dominates(j, j.preds.at[1]) { continue }
+    for {
+      a := last_store(j.preds.at[0])
+      b := last_store(j.preds.at[1])
+      if a == nil || b == nil || a.imm != b.imm || a.mem != b.mem || a.alias != b.alias || a.root != b.root { break }
+      x := resolve(a.args[1])
+      y := resolve(b.args[1])
+      if x != y && !(is_const(x) && is_const(y) && x.imm == y.imm) { break }
+      if a.mem == M_D != (resolve(b.args[0]).type == MD) || resolve(a.args[0]).type != resolve(b.args[0]).type { break }
+      phi := value2(O_PHI, resolve(a.args[0]).type, a.args[0], b.args[0])
+      first := j.first
+      for first != nil && first.op == O_PHI { first = first.next }
+      prepend(j, phi)
+      a.args[0] = phi
+      unlink(b)
+      unlink(a)
+      if first == nil { append(j, a) } else { insert_before(first, a) }
+    }
+  }
+}

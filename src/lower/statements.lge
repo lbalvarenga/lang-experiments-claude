@@ -1,0 +1,162 @@
+// Statements and control flow.
+
+var break_to *Block
+var continue_to *Block
+
+fn jump(to *Block) {
+  B.kind = B_JUMP
+  add_edge(B, to)
+}
+
+fn branch(c *Value, yes *Block, no *Block) {
+  B.kind = B_BRANCH
+  B.ctl = make(&ga, *Value, 1)
+  B.ctl[0] = c
+  add_edge(B, yes)
+  add_edge(B, no)
+}
+
+fn condition(n *Node, yes *Block, no *Block) {
+  if n.kind == N_LOGIC {
+    next := new_block()
+    if n.op == T_ANDAND { condition(n.a, next, no) } else { condition(n.a, yes, next) }
+    B = next
+    condition(n.b, yes, no)
+    return
+  }
+  if n.kind == N_UNARY && n.op == T_NOT {
+    condition(n.a, no, yes)
+    return
+  }
+  rvalue(n)
+  if n.type.kind != TY_BOOL { mismatch(n.tok, n.type, ty_bool) }
+  branch(n.v, yes, no)
+}
+
+fn lower_block(n *Node) {
+  outer := scope
+  for s := n.list; s != nil; s = s.next { lower_statement(s) }
+  leave_scope(outer)
+}
+
+fn lower_if(n *Node) {
+  yes := new_block()
+  end := new_block()
+  no := end
+  if n.c != nil { no = new_block() }
+  condition(n.a, yes, no)
+  B = yes
+  lower_block(n.b)
+  jump(end)
+  if n.c != nil {
+    B = no
+    if n.c.kind == N_IF { lower_if(n.c) } else { lower_block(n.c) }
+    jump(end)
+  }
+  B = end
+}
+
+// Loops are rotated: the condition is tested once before entry and then at
+// the bottom, so each iteration takes a single branch.
+fn lower_for(n *Node) {
+  outer := scope
+  outer_break := break_to
+  outer_continue := continue_to
+  body := new_block()
+  next := new_block()
+  end := new_block()
+  if n.a != nil { lower_statement(n.a) }
+  if n.b != nil { condition(n.b, body, end) } else { jump(body) }
+  B = body
+  break_to = end
+  continue_to = next
+  lower_block(n.d)
+  jump(next)
+  B = next
+  if n.c != nil { lower_statement(n.c) }
+  if n.b != nil { condition(n.b, body, end) } else { jump(body) }
+  B = end
+  break_to = outer_break
+  continue_to = outer_continue
+  leave_scope(outer)
+}
+
+fn lower_assign(n *Node) {
+  if !place(n.a) { fatal(n.tok, "cannot assign to this", "") }
+  t := n.a.type
+  dst := n.a.v
+  off := n.a.off
+  root := n.a.root
+  if n.op != 0 {
+    if is_aggregate(t) || t.kind == TY_SLICE { fatal(n.tok, "operator does not apply here", "") }
+    load_place(n.a)
+    rvalue(n.b)
+    if n.op != T_SHL && n.op != T_SHR { coerce(n.b, t) }
+    x := arith(n.op, t, n.a, n.b, n.tok)
+    access_root = root
+    store_value(t, dst, off, x, nil)
+    access_root = nil
+    return
+  }
+  if is_aggregate(t) {
+    if !place(n.b) { mismatch(n.b.tok, n.b.type, t) }
+    if !same_type(n.b.type, t) { mismatch(n.b.tok, n.b.type, t) }
+    escape(n.a)
+    escape(n.b)
+    copy_memory(t, dst, off, n.b.v, n.b.off)
+    return
+  }
+  rvalue(n.b)
+  coerce(n.b, t)
+  access_root = root
+  store_value(t, dst, off, n.b.v, n.b.v2)
+  access_root = nil
+}
+
+fn lower_statement(n *Node) {
+  switch n.kind {
+  case N_BLOCK: lower_block(n)
+  case N_IF: lower_if(n)
+  case N_FOR: lower_for(n)
+  case N_SWITCH: lower_switch(n)
+  case N_ASSIGN: lower_assign(n)
+  case N_EXPR:
+    if n.a.kind != N_CALL { fatal(n.tok, "this expression does nothing", "") }
+    rvalue(n.a)
+  case N_DEFINE:
+    rvalue(n.a)
+    default_type(n.a)
+    s := declare_local(n.name, n, n.a.type)
+    store_value(s.type, s.v, 0, n.a.v, n.a.v2)
+  case N_VAR:
+    t := eval_type(n.a)
+    layout(t)
+    if n.b != nil {
+      if is_aggregate(t) { fatal(n.tok, "assign aggregates separately", "") }
+      rvalue(n.b)
+      coerce(n.b, t)
+    }
+    s := declare_local(n.name, n, t)
+    if n.b != nil { store_value(t, s.v, 0, n.b.v, n.b.v2) } else { zero_memory(t, s.v, 0) }
+  case N_RETURN:
+    if n.a != nil {
+      rvalue(n.a)
+      coerce(n.a, F.ret)
+      words := type_words(F.ret)
+      B.ctl = make(&ga, *Value, words)
+      B.ctl[0] = n.a.v
+      if words == 2 { B.ctl[1] = n.a.v2 }
+    } else if F.ret.kind != TY_VOID {
+      fatal(n.tok, "missing return value", "")
+    }
+    B.kind = B_RET
+    B = new_block()
+  case N_BREAK, N_CONTINUE:
+    to := break_to
+    if n.kind == N_CONTINUE { to = continue_to }
+    if to == nil { fatal(n.tok, "not inside a loop", "") }
+    jump(to)
+    B = new_block()
+  default: fatal(n.tok, "unexpected declaration", "")
+  }
+}

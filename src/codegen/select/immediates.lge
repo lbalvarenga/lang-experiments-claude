@@ -1,0 +1,40 @@
+// Which constants AArch64 instructions can hold.
+
+fn fits_arith(x int) bool { return x >= 0 && (x < 4096 || x & 4095 == 0 && x < 1 << 24) }
+
+// Encodes x as N:immr:imms for the logical instructions, or returns -1.
+fn encode_mask(x int, bits int) int {
+  if bits == 32 { x = x & 0xffffffff | x << 32 }
+  if x == 0 || x == -1 { return -1 }
+  size := 64
+  for size > 2 {
+    half := size / 2
+    if (x ^ x >> half) & low_mask(half) != 0 { break }
+    size = half
+  }
+  m := low_mask(size)
+  e := x & m
+  // Rotate the run of ones down to bit zero.
+  r := 0
+  for r < size {
+    y := e
+    if r > 0 { y = (e >> r & low_mask(size - r) | e << (size - r)) & m }
+    if y & (y + 1) == 0 {
+      ones := 64 - clz(y as u64)
+      n := 0
+      if size == 64 { n = 1 }
+      s := (~(size * 2 - 1) & 63) | (ones - 1)
+      return n << 12 | ((size - r) & (size - 1)) << 6 | s
+    }
+    r++
+  }
+  return -1
+}
+
+fn fits_compare(x int) bool { return fits_arith(x) || fits_arith(-x) }
+
+fn fits_ccmp(y *Value) bool { return !is_const(y) || y.imm > -32 && y.imm < 32 }
+
+fn fits_offset(x int, size int) bool {
+  return x >= 0 && x & (size - 1) == 0 && x / size < 4096 || x >= -256 && x < 256
+}

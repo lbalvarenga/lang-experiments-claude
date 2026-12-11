@@ -1,0 +1,44 @@
+// How the language's types are represented in registers and memory.
+
+fn machine_type(t *Type) int {
+  switch t.kind {
+  case TY_VOID: return MV
+  case TY_F64, TY_CFLOAT: return MD
+  case TY_BOOL: return MW
+  }
+  if t.size < 8 { return MW }
+  return MX
+}
+
+fn mem_kind(t *Type) int {
+  if t.kind == TY_F64 { return M_D }
+  switch t.size {
+  case 1: if t.signed { return M_S8 } else { return M_U8 }
+  case 2: if t.signed { return M_S16 } else { return M_U16 }
+  case 4: return M_32
+  }
+  return M_64
+}
+
+fn mem_size(kind int) int {
+  switch kind {
+  case M_U8, M_S8: return 1
+  case M_U16, M_S16: return 2
+  case M_32, M_SW: return 4
+  case M_Q: return 16
+  }
+  return 8
+}
+
+fn alias_class(t *Type) int {
+  switch t.kind {
+  case TY_F64: return A_F64
+  case TY_PTR: return A_PTR
+  }
+  switch t.size {
+  case 2: return A_16
+  case 4: return A_32
+  case 8: return A_INT
+  }
+  return A_ANY
+}

@@ -1,0 +1,119 @@
+// Conditional branches, and pairs of tests joined with ccmp.
+
+fn plain_compare(c *Value) bool { return c.op == O_ICMP && c.args.len == 2 && c.uses == 1 }
+
+// (a < b) | (c < d), or the same with &, as cmp and ccmp.
+fn select_joined(b *Block) bool {
+  c := b.ctl[0]
+  b.joined = 0
+  if c.op != O_OR && c.op != O_AND || c.uses != 1 || c.args.len != 2 { return false }
+  x := c.args[0]
+  y := c.args[1]
+  if !plain_compare(x) || !plain_compare(y) { return false }
+  if !fits_ccmp(y.args[1]) {
+    x = c.args[1]
+    y = c.args[0]
+    if !fits_ccmp(y.args[1]) { return false }
+  }
+  b.joined = c.op
+  b.fused = BR_CMP
+  b.cond = x.cond
+  b.wide = x.wide
+  b.imm = 0
+  b.cond2 = y.cond
+  b.wide2 = y.wide
+  b.imm2 = 0
+  var list [4]*Value
+  n := 1
+  list[0] = x.args[0]
+  if is_const(x.args[1]) && fits_compare(x.args[1].imm) {
+    b.imm = x.args[1].imm
+    a := x.args[0]
+    if b.imm == 0 && (b.cond == C_EQ || b.cond == C_NE) && a.op == O_AND && a.uses == 1 && a.args.len == 2 &&
+       is_const(a.args[1]) && encode_mask(a.args[1].imm, type_bits(a.type)) >= 0 {
+      b.fused = BR_TST
+      b.imm = a.args[1].imm
+      list[0] = a.args[0]
+    }
+  } else {
+    list[1] = x.args[1]
+    n = 2
+  }
+  b.n1 = n
+  list[n] = y.args[0]
+  n++
+  if is_const(y.args[1]) {
+    b.imm2 = y.args[1].imm
+  } else {
+    list[n] = y.args[1]
+    n++
+  }
+  b.ctl = make(&ga, *Value, n)
+  for i := 0; i < n; i++ {
+    b.ctl[i] = list[i]
+    list[i].uses++
+  }
+  c.uses--
+  return true
+}
+
+fn select_branch(b *Block) {
+  if b.kind != B_BRANCH { return }
+  b.joined = 0
+  if select_joined(b) { return }
+  c := b.ctl[0]
+  b.cond = C_NE
+  b.imm = 0
+  b.fused = BR_ZERO
+  b.wide = false
+  if c.op == O_FCMP {
+    b.fused = BR_FCMP
+    b.cond = c.cond
+    operands := 2
+    if c.args[1].op == O_FCONST && c.args[1].imm == 0 { operands = 1 }
+    set_ctl(b, operands, c.args[0], c.args[1])
+    return
+  }
+  if c.op != O_ICMP { return }
+  b.cond = c.cond
+  b.wide = c.wide
+  x := c.args[0]
+  y := c.args[1]
+  if !is_const(y) || !fits_compare(y.imm) {
+    b.fused = BR_CMP
+    set_ctl(b, 2, x, y)
+  } else {
+    b.imm = y.imm
+    set_ctl(b, 1, x, nil)
+    if y.imm != 0 {
+      b.fused = BR_CMP
+    } else if c.cond == C_LT || c.cond == C_GE {
+      b.fused = BR_BIT
+      b.imm = 31
+      if c.wide { b.imm = 63 }
+      b.cond = C_NE
+      if c.cond == C_GE { b.cond = C_EQ }
+    } else if c.cond != C_EQ && c.cond != C_NE {
+      b.fused = BR_CMP
+    } else if x.op == O_AND && x.args.len == 2 && is_const(x.args[1]) {
+      m := x.args[1].imm
+      bits := type_bits(x.type)
+      if x.type == MW { m = m & 0xffffffff }
+      if is_pow2(m) {
+        b.fused = BR_BIT
+        b.imm = log2(m)
+        set_ctl(b, 1, x.args[0], nil)
+      } else if encode_mask(m, bits) >= 0 && x.uses == 2 && c.uses == 0 {
+        b.fused = BR_TST
+        b.imm = m
+        b.wide = x.type == MX
+        set_ctl(b, 1, x.args[0], nil)
+      }
+    }
+  }
+  if !b.wide {
+    for i := 0; i < b.ctl.len; i++ {
+      for b.ctl[i].op == O_TRUNC { set_ctl_arg(b, i, b.ctl[i].args[0]) }
+    }
+  }
+}

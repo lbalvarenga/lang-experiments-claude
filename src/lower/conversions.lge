@@ -1,0 +1,114 @@
+// Implicit conversions of untyped constants, and explicit ones with `as`.
+
+fn mismatch(tok *Token, from *Type, to *Type) {
+  put_str(&stderr, "expected ")
+  put_type(&stderr, to)
+  put_str(&stderr, ", got ")
+  put_type(&stderr, from)
+  put_byte(&stderr, '\n')
+  fatal(tok, "type mismatch", "")
+}
+
+// Wraps a value to the range of an integer type narrower than 32 bits.
+fn narrow(v *Value, t *Type) *Value {
+  if t.kind != TY_INT || t.size >= 4 { return v }
+  bits := t.size * 8
+  if is_const(v) {
+    x := v.imm & ((1 << bits) - 1)
+    if t.signed && x >> (bits - 1) != 0 { x -= 1 << bits }
+    return const_value(MW, x)
+  }
+  if !t.signed { return binary(O_AND, MW, v, const_value(MW, (1 << bits) - 1)) }
+  r := value1(O_SEXT, MW, v)
+  r.imm = bits
+  return emit(r)
+}
+
+fn coerce(n *Node, to *Type) {
+  from := n.type
+  if same_type(from, to) { return }
+  if from.kind == TY_CINT && to.kind == TY_INT {
+    if to.size < 8 {
+      low := 0
+      high := (1 << (to.size * 8)) - 1
+      if to.signed {
+        high = high >> 1
+        low = -high - 1
+      }
+      if n.v.imm < low || n.v.imm > high {
+        put_type(&stderr, to)
+        fatal(n.tok, " cannot hold this constant", "")
+      }
+    }
+    n.v = const_value(machine_type(to), n.v.imm)
+  } else if from.kind == TY_CINT && (to.kind == TY_F64 || to.kind == TY_CFLOAT) {
+    n.v = fconst_value(int_to_float_bits(n.v.imm))
+  } else if !(from.kind == TY_CFLOAT && to.kind == TY_F64 || from.kind == TY_NIL && to.kind == TY_PTR) {
+    mismatch(n.tok, from, to)
+  }
+  n.type = to
+}
+
+fn default_type(n *Node) {
+  if n.type.kind == TY_CINT { coerce(n, ty_int) }
+  if n.type.kind == TY_CFLOAT { coerce(n, ty_f64) }
+  if n.type.kind == TY_NIL { fatal(n.tok, "nil needs a type", "") }
+}
+
+fn widen(v *Value, signed bool) *Value {
+  if v.type == MX { return v }
+  if is_const(v) {
+    if signed { return const_value(MX, v.imm) }
+    return const_value(MX, v.imm & 0xffffffff)
+  }
+  if !signed { return emit(value1(O_ZEXT32, MX, v)) }
+  r := value1(O_SEXT, MX, v)
+  r.imm = 32
+  return emit(r)
+}
+
+fn truncate(v *Value) *Value {
+  if v.type == MW { return v }
+  if is_const(v) { return const_value(MW, v.imm) }
+  return emit(value1(O_TRUNC, MW, v))
+}
+
+fn is_address(t *Type) bool {
+  return t.kind == TY_PTR || t.kind == TY_NIL || t.kind == TY_CINT || t.kind == TY_INT && t.size == 8
+}
+
+fn cast(v *Value, from *Type, to *Type, tok *Token) *Value {
+  if same_type(from, to) { return v }
+  if (from.kind == TY_PTR || to.kind == TY_PTR) && is_address(from) && is_address(to) { return v }
+  if to.kind == TY_F64 {
+    if from.kind == TY_CFLOAT { return v }
+    if from.kind == TY_CINT { return fconst_value(int_to_float_bits(v.imm)) }
+    if from.kind == TY_INT {
+      op := O_UTOF
+      if from.signed { op = O_ITOF }
+      r := value1(op, MD, v)
+      r.wide = v.type == MX
+      return emit(r)
+    }
+  }
+  if to.kind == TY_INT {
+    mt := machine_type(to)
+    if from.kind == TY_F64 || from.kind == TY_CFLOAT {
+      op := O_FTOU
+      if to.signed { op = O_FTOI }
+      r := emit(value1(op, mt, v))
+      r.wide = mt == MX
+      return narrow(r, to)
+    }
+    if is_int(from) || from.kind == TY_BOOL {
+      if mt == MX { return widen(v, from.signed) }
+      v = truncate(v)
+      if from.kind == TY_BOOL { return v }
+      if from.size < to.size && (!from.signed || to.signed) { return v }
+      if from.size == to.size && from.signed == to.signed { return v }
+      return narrow(v, to)
+    }
+  }
+  mismatch(tok, from, to)
+  return v
+}

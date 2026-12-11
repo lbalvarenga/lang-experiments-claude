@@ -1,0 +1,138 @@
+// Function calls, builtins, new and make.
+
+enum {
+  BI_LEN = 1, BI_SQRT, BI_FABS, BI_BITS, BI_FROM_BITS, BI_CLZ, BI_CTZ, BI_MULHI, BI_TRAP, BI_SYSCALL
+}
+
+fn lower_new(n *Node) {
+  rvalue(n.a)
+  arena := runtime("arena_alloc").params[0]
+  coerce(n.a, arena)
+  t := eval_type(n.b)
+  layout(t)
+  var args [2]*Value
+  args[0] = n.a.v
+  args[1] = const_value(MX, t.size)
+  n.type = pointer_to(t)
+  if n.kind == N_MAKE {
+    count := index_value(n.c)
+    args[1] = scale(count, t.size)
+    n.type = slice_of(t)
+    n.v2 = count
+  }
+  n.v = call_runtime("arena_alloc", MX, args[0:2])
+}
+
+fn lower_builtin(n *Node, which int) {
+  count := 0
+  for a := n.list; a != nil; a = a.next { count++ }
+  want := 1
+  switch which {
+  case BI_TRAP: want = 0
+  case BI_MULHI: want = 2
+  case BI_SYSCALL: want = 7
+  }
+  if count != want { fatal(n.tok, "wrong number of arguments for", n.name.s) }
+  a := n.list
+  if which == BI_LEN {
+    is_place := place(a)
+    n.type = ty_int
+    if a.type.kind == TY_PTR && a.type.elem.kind == TY_ARRAY { a.type = a.type.elem }
+    if a.type.kind == TY_ARRAY {
+      n.v = const_value(MX, a.type.len)
+    } else if a.type.kind == TY_SLICE {
+      n.v = a.v2
+      if is_place { n.v = load_value(ty_int, a.v, a.off + 8) }
+    } else {
+      fatal(n.tok, "len needs a slice or an array", "")
+    }
+    return
+  }
+  for arg := n.list; arg != nil; arg = arg.next { rvalue(arg) }
+  switch which {
+  case BI_SQRT, BI_FABS:
+    coerce(a, ty_f64)
+    op := O_FABS
+    if which == BI_SQRT { op = O_FSQRT }
+    n.type = ty_f64
+    n.v = emit(value1(op, MD, a.v))
+  case BI_BITS:
+    coerce(a, ty_f64)
+    n.type = ty_uint
+    n.v = emit(value1(O_FBITS, MX, a.v))
+  case BI_FROM_BITS:
+    coerce(a, ty_uint)
+    n.type = ty_f64
+    n.v = emit(value1(O_BITSF, MD, a.v))
+  case BI_CLZ, BI_CTZ:
+    coerce(a, ty_uint)
+    n.type = ty_int
+    n.v = a.v
+    if which == BI_CTZ { n.v = emit(value1(O_RBIT, MX, n.v)) }
+    n.v = emit(value1(O_CLZ, MX, n.v))
+  case BI_MULHI:
+    coerce(a, ty_uint)
+    coerce(a.next, ty_uint)
+    n.type = ty_uint
+    n.v = binary(O_MULHU, MX, a.v, a.next.v)
+  case BI_TRAP:
+    n.type = ty_void
+    B.kind = B_TRAP
+    B = new_block()
+  case BI_SYSCALL:
+    n.type = ty_int
+    v := new_value(O_SYSCALL, MX, 7)
+    i := 0
+    for arg := a; arg != nil; arg = arg.next {
+      coerce(arg, ty_int)
+      v.args[i] = arg.v
+      i++
+    }
+    n.v = emit(v)
+  }
+}
+
+fn builtin(name str) int {
+  if str_eq(name, "len") { return BI_LEN }
+  if str_eq(name, "sqrt") { return BI_SQRT }
+  if str_eq(name, "fabs") { return BI_FABS }
+  if str_eq(name, "bits") { return BI_BITS }
+  if str_eq(name, "from_bits") { return BI_FROM_BITS }
+  if str_eq(name, "clz") { return BI_CLZ }
+  if str_eq(name, "ctz") { return BI_CTZ }
+  if str_eq(name, "mulhi") { return BI_MULHI }
+  if str_eq(name, "trap") { return BI_TRAP }
+  if str_eq(name, "syscall") { return BI_SYSCALL }
+  return 0
+}
+
+fn lower_call(n *Node) {
+  if B == nil { fatal(n.tok, "not a constant expression", "") }
+  s := n.name.sym
+  if s == nil {
+    which := builtin(n.name.s)
+    if which == 0 { fatal(n.tok, "unknown function", n.name.s) }
+    lower_builtin(n, which)
+    return
+  }
+  if s.kind != S_FUNC { fatal(n.tok, "not a function", n.name.s) }
+  f := s.func
+  v := new_value(O_CALL, machine_type(f.ret), f.words)
+  v.func = f
+  f.callers++
+  i := 0
+  word := 0
+  for a := n.list; a != nil; a = a.next {
+    if i == f.params.len { fatal(n.tok, "too many arguments for", n.name.s) }
+    rvalue(a)
+    coerce(a, f.params[i])
+    v.args[word] = a.v
+    if type_words(f.params[i]) == 2 { v.args[word + 1] = a.v2 }
+    word += type_words(f.params[i])
+    i++
+  }
+  if i < f.params.len { fatal(n.tok, "too few arguments for", n.name.s) }
+  n.type = f.ret
+  n.v = emit(v)
+  if f.ret.kind == TY_SLICE { n.v2 = emit(value1(O_RES2, MX, v)) }
+}

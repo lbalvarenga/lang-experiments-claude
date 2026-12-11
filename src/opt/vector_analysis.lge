@@ -1,0 +1,295 @@
+// Loop vectorization. A loop is widened by running W = lanes * unroll
+// iterations at once. Values fall into three classes: uniform (the same in
+// every iteration), linear in the induction variable (addresses), and vector.
+// Control flow inside the loop has to be uniform, which lets an outer loop be
+// widened around a scalar inner loop. The original loop stays behind to run
+// the remaining iterations.
+
+enum { K_UNIFORM, K_LINEAR, K_VECTOR, K_BAD }
+
+const MAX_VECTOR_BLOCKS = 12
+const MAX_UNROLL = 4
+const VECTOR_REGS = 20
+
+struct Info {
+  kind int
+  coef int        // K_LINEAR: change per iteration
+  step int        // the increment that feeds a linear phi back
+  reduction bool  // a sum across iterations
+  scalar *Value   // copies in the widened loop
+  wide [MAX_UNROLL]*Value
+}
+
+struct Widening {
+  loop *Loop
+  latch *Block
+  iv *Value
+  next *Value
+  bound *Value
+  inclusive bool
+  start *Value
+  elem int       // bytes per element
+  lanes int
+  unroll int
+  vectors int
+  prep *Block
+}
+
+var info []Info
+var W Widening
+
+fn infos(v *Value) *Info { return &info[v.id] }
+fn inside(v *Value) bool { return v.block != nil && in_loop(v.block, W.loop) }
+
+fn kind_of(v *Value) int {
+  if !inside(v) { return K_UNIFORM }
+  return infos(v).kind
+}
+
+fn coef_of(v *Value) int {
+  if kind_of(v) != K_LINEAR { return 0 }
+  return infos(v).coef
+}
+
+fn lane_of(v *Value) int {
+  if v.type == MD { return L_F }
+  switch W.elem {
+  case 1: return L_B
+  case 2: return L_H
+  case 4: return L_S
+  }
+  return L_D
+}
+
+// Finds the latch, the induction variable and the bound.
+fn find_bound(l *Loop) bool {
+  h := l.header
+  W.loop = l
+  if h.preds.n != 2 || l.blocks.n > MAX_VECTOR_BLOCKS { return false }
+  W.latch = h.preds.at[0]
+  if !in_loop(W.latch, l) { W.latch = h.preds.at[1] }
+  for i := 0; i < l.blocks.n; i++ {
+    b := l.blocks.at[i]
+    if b.kind != B_JUMP && b.kind != B_BRANCH { return false }
+    for j := 0; j < b.succs.n; j++ {
+      if !in_loop(b.succs.at[j], l) && b != W.latch { return false }
+    }
+    for v := b.first; v != nil; v = v.next {
+      if v.op == O_CALL || v.op == O_SYSCALL { return false }
+    }
+  }
+  b := W.latch
+  if b.kind != B_BRANCH || b.succs.at[0] != h && b.succs.at[1] != h { return false }
+  if in_loop(b.succs.at[0], l) && in_loop(b.succs.at[1], l) { return false }
+  c := b.ctl[0]
+  if c.op != O_ICMP || !c.wide { return false }
+  cond := c.cond
+  if b.succs.at[1] == h { cond = cond ^ 1 }
+  x := c.args[0]
+  W.bound = c.args[1]
+  if !inside(x) {
+    x = c.args[1]
+    W.bound = c.args[0]
+    cond = swap_cond(cond)
+  }
+  if !inside(x) || inside(W.bound) || cond != C_LT && cond != C_LE { return false }
+  W.inclusive = cond == C_LE
+  if x.op != O_ADD || !is_const_of(x.args[1], 1) || x.args[0].op != O_PHI || x.args[0].block != h { return false }
+  W.iv = x.args[0]
+  W.next = x
+  k := pred_index(h, W.latch)
+  W.start = W.iv.args[1 - k]
+  return W.iv.args[k] == x
+}
+
+fn uses_inside(v *Value) int {
+  n := 0
+  for i := 0; i < W.loop.blocks.n; i++ {
+    b := W.loop.blocks.at[i]
+    for u := b.first; u != nil; u = u.next {
+      for j := 0; j < u.args.len; j++ {
+        if u.args[j] == v { n++ }
+      }
+    }
+    for j := 0; j < b.ctl.len; j++ {
+      if b.ctl[j] == v { n++ }
+    }
+  }
+  return n
+}
+
+fn classify_header() bool {
+  h := W.loop.header
+  k := pred_index(h, W.latch)
+  for v := h.first; v != nil && v.op == O_PHI; v = v.next {
+    x := v.args[k]
+    if !inside(x) || x.op != O_ADD { return false }
+    if x.args[0] == v && is_const(x.args[1]) {
+      allowed := 1
+      if v == W.iv { allowed = 2 }
+      if uses_inside(x) != allowed || v.type != MX { return false }
+      infos(v).kind = K_LINEAR
+      infos(v).coef = x.args[1].imm
+      infos(x).step = x.args[1].imm
+      continue
+    }
+    if x.args[0] != v && x.args[1] != v || x.args[0] == x.args[1] { return false }
+    if uses_inside(v) != 1 || uses_inside(x) != 1 { return false }
+    infos(v).kind = K_VECTOR
+    infos(v).reduction = true
+    infos(x).reduction = true
+  }
+  return true
+}
+
+fn vector_op(v *Value) bool {
+  wide_lanes := W.elem >= 4
+  switch v.op {
+  case O_ADD, O_SUB, O_AND, O_OR, O_XOR: return true
+  case O_NEG: return true
+  case O_MUL: return W.elem < 8
+  case O_SEXT: return W.elem * 8 == v.imm && v.type == MW
+  case O_SHL, O_SHR, O_SAR: return wide_lanes && is_const(v.args[1])
+  case O_FADD, O_FSUB, O_FMUL, O_FDIV, O_FNEG, O_FABS, O_FSQRT: return true
+  }
+  return false
+}
+
+fn set_elem(size int) bool {
+  if W.elem == 0 { W.elem = size }
+  return W.elem == size
+}
+
+fn classify(v *Value) int {
+  i := infos(v)
+  if v.op == O_PHI {
+    if v.block == W.loop.header { return i.kind }
+    k := K_UNIFORM
+    for j := 0; j < v.args.len; j++ {
+      a := kind_of(v.args[j])
+      if a == K_LINEAR { return K_BAD }
+      k = larger(k, a)
+    }
+    return k
+  }
+  if v.op == O_LOAD || v.op == O_STORE {
+    base := v.args[address_arg(v)]
+    k := kind_of(base)
+    if v.op == O_STORE && kind_of(v.args[0]) == K_LINEAR { return K_BAD }
+    if k == K_UNIFORM && v.op == O_LOAD { return K_UNIFORM }
+    if k != K_LINEAR || coef_of(base) != mem_size(v.mem) || !set_elem(mem_size(v.mem)) { return K_BAD }
+    return K_VECTOR
+  }
+  if !is_pure(v) { return K_BAD }
+  k := K_UNIFORM
+  linear := false
+  for j := 0; j < v.args.len; j++ {
+    a := kind_of(v.args[j])
+    if a == K_LINEAR { linear = true } else { k = larger(k, a) }
+  }
+  if !linear { return k }
+  if k != K_UNIFORM || v.type != MX { return K_BAD }
+  a := coef_of(v.args[0])
+  switch v.op {
+  case O_ADD: i.coef = a + coef_of(v.args[1])
+  case O_SUB: i.coef = a - coef_of(v.args[1])
+  case O_SHL: if !is_const(v.args[1]) { return K_BAD } else { i.coef = a << v.args[1].imm }
+  case O_MUL: if !is_const(v.args[1]) { return K_BAD } else { i.coef = a * v.args[1].imm }
+  default: return K_BAD
+  }
+  return K_LINEAR
+}
+
+fn classify_body(f *Func) bool {
+  changed := true
+  for changed {
+    changed = false
+    for i := W.loop.header.order; i < f.blocks.n; i++ {
+      b := f.blocks.at[i]
+      if !in_loop(b, W.loop) { continue }
+      for v := b.first; v != nil; v = v.next {
+        if b == W.latch && v == b.ctl[0] { continue }
+        k := classify(v)
+        if k == K_BAD { return false }
+        if k != infos(v).kind {
+          infos(v).kind = k
+          changed = true
+        }
+      }
+      if b != W.latch && b.ctl.len > 0 && kind_of(b.ctl[0]) != K_UNIFORM { return false }
+    }
+  }
+  return W.elem != 0
+}
+
+// Now that the element size is known, checks that every vector value fits it.
+fn check_lanes() bool {
+  W.vectors = 0
+  for i := 0; i < W.loop.blocks.n; i++ {
+    b := W.loop.blocks.at[i]
+    for v := b.first; v != nil; v = v.next {
+      if infos(v).kind != K_VECTOR { continue }
+      W.vectors++
+      if v.op == O_STORE { continue }
+      if v.type == MD || v.type == MX {
+        if W.elem != 8 { return false }
+      } else if W.elem > 4 {
+        return false
+      }
+      if v.op != O_LOAD && v.op != O_PHI && !vector_op(v) { return false }
+      // Floating-point sums can't be reordered, and narrow ones would wrap early.
+      if infos(v).reduction && (v.type == MD || W.elem < 4) { return false }
+    }
+  }
+  return true
+}
+
+fn independent(a *Value, b *Value) bool {
+  if distinct_objects(a, b) { return true }
+  if a.imm == b.imm && a.mem == b.mem && a.args[address_arg(a)] == b.args[address_arg(b)] {
+    return W.loop.blocks.n == 1 && kind_of(a.args[address_arg(a)]) == K_LINEAR
+  }
+  return false
+}
+
+fn check_memory() bool {
+  var stores Values
+  for i := 0; i < W.loop.blocks.n; i++ {
+    for v := W.loop.blocks.at[i].first; v != nil; v = v.next {
+      if v.op == O_STORE { push_value(&stores, v) }
+    }
+  }
+  for i := 0; i < W.loop.blocks.n; i++ {
+    for v := W.loop.blocks.at[i].first; v != nil; v = v.next {
+      if v.op != O_LOAD && v.op != O_STORE { continue }
+      for j := 0; j < stores.n; j++ {
+        if stores.at[j] != v && !independent(stores.at[j], v) { return false }
+      }
+    }
+  }
+  return true
+}
+
+// Values needed after the loop have to be ones we can reconstruct.
+fn can_finish(v *Value) bool {
+  i := infos(v)
+  if i.kind == K_UNIFORM { return v != W.latch.ctl[0] }
+  if i.kind == K_LINEAR { return v == W.iv || i.step != 0 }
+  return i.reduction && v.op == O_ADD
+}
+
+fn check_results(f *Func) bool {
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if in_loop(b, W.loop) { continue }
+    for v := b.first; v != nil; v = v.next {
+      for j := 0; j < v.args.len; j++ {
+        if inside(v.args[j]) && !can_finish(v.args[j]) { return false }
+      }
+    }
+    for j := 0; j < b.ctl.len; j++ {
+      if inside(b.ctl[j]) && !can_finish(b.ctl[j]) { return false }
+    }
+  }
+  return true
+}

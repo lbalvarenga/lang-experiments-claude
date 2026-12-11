@@ -1,0 +1,65 @@
+// Operand registers. What has none is loaded into a temporary.
+
+var int_temp int
+var fp_temp int
+
+fn rematerialize(reg int, c *Value) {
+  if c.op == O_FCONST {
+    put_fconst(reg - 32, c.imm)
+  } else if c.op == O_SLOT {
+    wrote(reg)
+    put_add_imm(reg, SP, slot_offset(c))
+  } else {
+    put_const(reg, c.imm, c.type == MX)
+  }
+}
+
+// The register holding v, loading it into a temporary when it has none.
+fn use(v *Value) int {
+  if v.op == O_CONST && v.block == nil { return ZR }
+  w := web_of(v)
+  if w.reg >= 32 { return w.reg - 32 }
+  if w.reg >= 0 { return w.reg }
+  t := 0
+  if w.fp {
+    t = fp_temp
+    fp_temp++
+  } else {
+    t = int_temp
+    int_temp++
+  }
+  load_web(w, t)
+  if w.fp { return t - 32 }
+  return t
+}
+
+fn load_web(w *Web, reg int) {
+  if w.quad {
+    wrote(reg)
+    put_frame_quad(0x3dc00000, reg - 32, w.slot)
+  } else if w.remat != nil { rematerialize(reg, w.remat) } else { frame_load(reg, spill_base + w.slot * 8) }
+}
+
+fn def(v *Value) int {
+  w := web_of(v)
+  if w.reg < 0 {
+    if w.fp { return 29 }
+    return 16
+  }
+  wrote(w.reg)
+  if w.reg >= 32 { return w.reg - 32 }
+  return w.reg
+}
+
+fn finish(v *Value) {
+  w := web_of(v)
+  if w.reg >= 0 || w.remat != nil { return }
+  off := spill_base + w.slot * 8
+  if w.quad {
+    put_frame_quad(0x3d800000, 29, w.slot)
+  } else if w.fp {
+    frame_store(32 + 29, off)
+  } else {
+    frame_store(16, off)
+  }
+}

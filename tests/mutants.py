@@ -16,38 +16,38 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "build/mutants"
 LIB = [ROOT / "lib/std.lge", ROOT / "lib/float.lge"]
-SRC = sorted((ROOT / "src").glob("*.lge"))
+SRC = sorted((ROOT / "src").rglob("*.lge"))
 INPUTS = [[ROOT / "lib/std.lge", *SRC]] + [
     [*LIB, p] for p in [*sorted((ROOT / "bench/programs").glob("*.lge")), *sorted((ROOT / "tests").glob("*.lge"))]]
 
-# Name, file, original text, broken text, the pass to blame.
+# Name, file (names are unique across src/), original text, broken text, the pass to blame.
 MUTANTS = [
     ("value numbering ignores dominance", "gvn", " && dominates(x.block, v.block)", "", "gvn"),
-    ("dead code removal forgets control operands", "gvn", "      mark_live(b.ctl[j], &work)\n", "", "remove_dead"),
+    ("dead code removal forgets control operands", "dead_code", "      mark_live(b.ctl[j], &work)\n", "", "remove_dead"),
     ("removing an edge leaves the phi argument", "cfg", "    v.args = v.args[0:b.preds.n - 1]\n", "", None),
-    ("merging blocks leaves the old predecessor", "cfg", "    t.preds.at[pred_index(t, s)] = b\n", "", "cleanup_cfg"),
+    ("merging blocks leaves the old predecessor", "cfg_cleanup", "    t.preds.at[pred_index(t, s)] = b\n", "", "cleanup_cfg"),
     ("promotion carries values into sibling branches", "promote", "    undo.v.cur = undo.old\n", "", "promote"),
     ("inlining loses the second result", "inline", "    replace(second, results[1])\n", "", "inline_calls"),
-    ("load merging reads an address too early", "memory", "v.args[0].block == b || clobbered_before(v)",
+    ("load merging reads an address too early", "loads", "v.args[0].block == b || clobbered_before(v)",
      "clobbered_before(v)", "optimize_memory"),
-    ("hoisting ignores where operands come from", "memory", "    if !outside(v.args[i], l) { return false }\n", "",
+    ("hoisting ignores where operands come from", "hoist", "    if !outside(v.args[i], l) { return false }\n", "",
      "hoist_invariants"),
-    ("widened values keep their scalar type", "vector", "    c.type = MQ\n", "", "vectorize"),
-    ("joining branches leaves dominators stale", "memory",
+    ("widened values keep their scalar type", "vector_widening", "    c.type = MQ\n", "", "vectorize"),
+    ("joining branches leaves dominators stale", "branch_joining",
      "if join_branch(f.blocks.at[i]) { any = true }", "join_branch(f.blocks.at[i])", "join_branches"),
-    ("jump threading doesn't repair SSA", "thread", "        x.args[j] = l\n", "", "thread_once"),
-    ("splats forget their lanes", "vector", "  d.lane = lane_of(v)\n", "", "vectorize"),
-    ("constants shared between widths (had this bug)", "select",
+    ("jump threading doesn't repair SSA", "jump_threading", "        x.args[j] = l\n", "", "thread_once"),
+    ("splats forget their lanes", "vector_widening", "  d.lane = lane_of(v)\n", "", "vectorize"),
+    ("constants shared between widths (had this bug)", "constants",
      "(a.type == b.type || a.op == O_CONST && a.imm >= 0)", "(a.type == MD) == (b.type == MD)", "select_func"),
-    ("a move's own use isn't counted (had this bug)", "regalloc", "    prepend(s, m)\n    v.uses++\n", "    prepend(s, m)\n",
+    ("a move's own use isn't counted (had this bug)", "block_layout", "    prepend(s, m)\n    v.uses++\n", "    prepend(s, m)\n",
      "allocate_registers"),
-    ("coalescing ignores interference", "regalloc", "if overlap(x.segs, y.segs) || x.fp != y.fp {", "if x.fp != y.fp {",
+    ("coalescing ignores interference", "coalescing", "if overlap(x.segs, y.segs) || x.fp != y.fp {", "if x.fp != y.fp {",
      "allocate_registers"),
-    ("calls don't clobber anything", "regalloc", "        w.avoid |= calls[k].clobbers\n", "", "allocate_registers"),
-    ("vectors survive calls in half-saved registers (had this bug)", "regalloc", "if w.quad && crosses {", "if w.quad && w.avoid != 0 {",
+    ("calls don't clobber anything", "costs", "        w.avoid |= calls[k].clobbers\n", "", "allocate_registers"),
+    ("vectors survive calls in half-saved registers (had this bug)", "costs", "if w.quad && crosses {", "if w.quad && w.avoid != 0 {",
      "allocate_registers"),
-    ("occupied registers look free", "regalloc", "    if reg_busy(r + base, w.segs) { continue }\n", "", "allocate_registers"),
-    ("splitting cuts a value where it isn't defined", "split", "if l == nil || in_loop(v.block, l) ||", "if l == nil ||",
+    ("occupied registers look free", "assignment", "    if reg_busy(r + base, w.segs) { continue }\n", "", "allocate_registers"),
+    ("splitting cuts a value where it isn't defined", "splitting", "if l == nil || in_loop(v.block, l) ||", "if l == nil ||",
      "allocate_registers"),
 ]
 

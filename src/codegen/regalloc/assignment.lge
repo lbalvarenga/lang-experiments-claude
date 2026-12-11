@@ -1,0 +1,175 @@
+// Register allocation. Values joined by phis are merged into webs, and webs
+// get registers in order of how much they save per instruction they occupy.
+// A web that finds no register lives in the frame, or is recomputed at each
+// use when it's a constant. x16-x18 and v29-v31 stay free for that.
+
+var occupied []u64
+var occ_words int
+var frame_slots int
+
+fn reg_busy(reg int, s *Seg) bool {
+  row := occupied[reg * occ_words:(reg + 1) * occ_words]
+  for ; s != nil; s = s.next {
+    i := s.from >> 6
+    last := (s.to - 1) >> 6
+    first_mask := -1 << (s.from & 63)
+    last_mask := (-1 as u64 >> (63 - ((s.to - 1) & 63))) as int
+    if i == last {
+      if row[i] as int & first_mask & last_mask != 0 { return true }
+      continue
+    }
+    if row[i] as int & first_mask != 0 || row[last] as int & last_mask != 0 { return true }
+    for i++; i < last; i++ {
+      if row[i] != 0 { return true }
+    }
+  }
+  return false
+}
+
+fn occupy(reg int, s *Seg) {
+  row := occupied[reg * occ_words:(reg + 1) * occ_words]
+  for ; s != nil; s = s.next {
+    for p := s.from; p < s.to; {
+      if p & 63 == 0 && s.to - p >= 64 {
+        row[p >> 6] = ~0
+        p += 64
+      } else {
+        row[p >> 6] |= 1 as u64 << (p & 63)
+        p++
+      }
+    }
+  }
+}
+
+fn choose_register(w *Web, used_saved *int) int {
+  base := 0
+  allowed := INT_REGS
+  saved := INT_CALLEE_SAVED
+  if w.fp {
+    base = 32
+    allowed = FP_REGS
+    saved = FP_CALLEE_SAVED
+  }
+  if opt_few_regs {
+    allowed = FEW_INT_REGS
+    if w.fp { allowed = FEW_FP_REGS }
+  }
+  allowed = allowed & ~w.avoid
+  wanted := -1
+  if w.phi != nil {
+    p := w.phi
+    for p.merged != nil { p = p.merged }
+    wanted = p.reg
+  }
+  best := -1
+  best_score := 0
+  for bits := allowed; bits != 0; bits &= bits - 1 {
+    r := ctz(bits as u64)
+    score := w.pref[r] * 4 + 2 * ENTRY_FREQ
+    if r + base == wanted { score += 8 * ENTRY_FREQ }
+    // Saving a register costs a store and a load.
+    if saved >> r & 1 != 0 {
+      score -= ENTRY_FREQ
+      if *used_saved >> (r + base) & 1 == 0 { score -= 2 * ENTRY_FREQ }
+    }
+    if best >= 0 && score <= best_score { continue }
+    if reg_busy(r + base, w.segs) { continue }
+    best = r
+    best_score = score
+  }
+  if best < 0 { return -1 }
+  if saved >> best & 1 != 0 && *used_saved >> (best + base) & 1 == 0 {
+    // A constant is better recomputed if that's cheaper. Leaving other values
+    // in the frame by the same reasoning saves instructions but not time.
+    if w.remat != nil && w.weight < 2 * ENTRY_FREQ { return -1 }
+    *used_saved |= 1 << (best + base)
+  }
+  return best + base
+}
+
+fn sort_webs(a []*Web, tmp []*Web) {
+  if a.len < 2 { return }
+  h := a.len / 2
+  sort_webs(a[0:h], tmp[0:h])
+  sort_webs(a[h:], tmp[h:])
+  for i := 0; i < a.len; i++ { tmp[i] = a[i] }
+  i := 0
+  j := h
+  for k := 0; k < a.len; k++ {
+    if j == a.len || i < h && tmp[i].priority >= tmp[j].priority {
+      a[k] = tmp[i]
+      i++
+    } else {
+      a[k] = tmp[j]
+      j++
+    }
+  }
+}
+
+// One attempt at giving every web a register. Returns the callee-saved
+// registers in use.
+fn assign_registers(f *Func) int {
+  count := 0
+  ncalls := 0
+  pos := 0
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    b.start = pos
+    for v := b.first; v != nil; v = v.next {
+      v.id = count
+      count++
+      // The second result appears along with the first.
+      if v.op != O_RES2 { pos += 2 }
+      v.pos = pos
+      if v.op == O_CALL || v.op == O_SYSCALL { ncalls++ }
+    }
+    pos += 4
+    b.end = pos
+  }
+
+  values := make(&pass_arena, *Value, count)
+  webs = make(&pass_arena, *Web, count)
+  nwebs = 0
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next {
+      values[v.id] = v
+      v.web = nil
+      if v.type != MV { new_web(v) }
+    }
+  }
+  sets := compute_liveness(f, count)
+  build_ranges(f, sets, values)
+  coalesce(f)
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next { tie_operands(v) }
+  }
+  analyze(f, make(&pass_arena, CallSite, ncalls))
+
+  order := make(&pass_arena, *Web, nwebs)
+  n := 0
+  for i := 0; i < nwebs; i++ {
+    if webs[i].merged == nil {
+      order[n] = webs[i]
+      n++
+    }
+  }
+  order = order[0:n]
+  sort_webs(order, make(&pass_arena, *Web, n))
+  occ_words = (pos + 64) / 64
+  occupied = make(&pass_arena, u64, occ_words * 64)
+  used_saved := 0
+  frame_slots = 0
+  for i := 0; i < n; i++ {
+    w := order[i]
+    w.reg = choose_register(w, &used_saved)
+    if w.reg >= 0 {
+      occupy(w.reg, w.segs)
+    } else if w.remat == nil {
+      if w.quad { frame_slots = (frame_slots + 1) & ~1 }
+      w.slot = frame_slots
+      frame_slots++
+      if w.quad { frame_slots++ }
+    }
+  }
+  return used_saved
+}

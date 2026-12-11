@@ -1,0 +1,68 @@
+// Merges webs so that phis and tied operands need no moves.
+
+fn overlap(a *Seg, b *Seg) bool {
+  for a != nil && b != nil {
+    if a.to <= b.from { a = a.next } else if b.to <= a.from { b = b.next } else { return true }
+  }
+  return false
+}
+
+fn merge_segs(a *Seg, b *Seg) *Seg {
+  first := nil as *Seg
+  tail := &first
+  for a != nil || b != nil {
+    if b == nil || a != nil && a.from < b.from {
+      *tail = a
+      tail = &a.next
+      a = a.next
+    } else {
+      *tail = b
+      tail = &b.next
+      b = b.next
+    }
+  }
+  return first
+}
+
+fn coalesce(f *Func) {
+  deepest := 0
+  for i := 0; i < f.blocks.n; i++ { deepest = larger(deepest, f.blocks.at[i].depth) }
+  for d := deepest; d >= 0; d-- {
+    for i := 0; i < f.blocks.n; i++ {
+      b := f.blocks.at[i]
+      if b.depth != d { continue }
+      for v := b.first; v != nil && v.op == O_PHI; v = v.next {
+        // The back edge is the one worth removing a move from, so go last to
+        // first in terms of position.
+        for pass := 0; pass < 2; pass++ {
+          for j := 0; j < v.args.len; j++ {
+            back := b.preds.at[j].order >= b.order
+            if back != (pass == 0) || v.args[j].block == nil { continue }
+            x := web_of(v)
+            y := web_of(v.args[j])
+            if x == y { continue }
+            if overlap(x.segs, y.segs) || x.fp != y.fp {
+              x.phi = y
+              y.phi = x
+              continue
+            }
+            x.segs = merge_segs(x.segs, y.segs)
+            x.remat = nil
+            y.merged = x
+          }
+        }
+      }
+    }
+  }
+}
+
+// Vector multiply-accumulate overwrites its addend.
+fn tie_operands(v *Value) {
+  if v.type != MQ || v.op != O_FMADD && v.op != O_FMSUB && v.op != O_MADD { return }
+  x := web_of(v)
+  y := web_of(v.args[2])
+  if x == y { return }
+  if overlap(x.segs, y.segs) { return }
+  x.segs = merge_segs(x.segs, y.segs)
+  y.merged = x
+}

@@ -1,0 +1,117 @@
+// Stack frames: their layout, access, and setup on the paths that need one.
+
+var spill_base int
+var slot_base int
+var frame_size int
+var frame_at *Block
+var saved_mask int
+
+fn slot_offset(v *Value) int { return slot_base + v.off }
+
+fn frame_load(reg int, off int) {
+  wrote(reg)
+  pair_ok = 0
+  if reg >= 32 { put_frame(0xfd400000, reg - 32, off) } else { put_frame(0xf9400000, reg, off) }
+}
+
+fn frame_store(reg int, off int) {
+  pair_ok = 0
+  if reg >= 32 { put_frame(0xfd000000, reg - 32, off) } else { put_frame(0xf9000000, reg, off) }
+}
+
+fn put_frame_quad(op int, reg int, slot int) {
+  pair_ok = 0
+  off := spill_base + slot * 8
+  if off >= 65536 { die("too many spilled values") }
+  put(op | off >> 4 << 10 | SP << 5 | reg)
+}
+
+fn put_frame(op int, reg int, off int) {
+  if off >= 32768 { die("too many spilled values") }
+  put(op | off >> 3 << 10 | SP << 5 | reg)
+}
+
+fn emit_prologue() {
+  if frame_size == 0 { return }
+  put_add_imm(SP, SP, -frame_size)
+  put_saved(0xf9000000, 0xa9000000)
+}
+
+// Whether v needs the frame: for its own storage, for a saved register, or
+// because it's a call.
+fn needs_frame(v *Value) bool {
+  if v.op == O_CALL || v.op == O_SLOT && v.uses > 0 { return true }
+  w := web_of(v)
+  if w == nil { return false }
+  return w.slot >= 0 || w.reg >= 0 && saved_mask >> w.reg & 1 != 0
+}
+
+// The frame can be set up later than the entry when a block dominates all that
+// needs it, runs once, and nothing after it is also reachable around it.
+fn frame_block(f *Func) *Block {
+  s := nil as *Block
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; v = v.next {
+      if !needs_frame(v) { continue }
+      if s == nil { s = b }
+      for !dominates(s, b) { s = s.idom }
+      break
+    }
+  }
+  for s != nil && s != f.entry && !closed_region(f, s) { s = s.idom }
+  if s == nil { return f.entry }
+  return s
+}
+
+fn closed_region(f *Func, s *Block) bool {
+  if s.depth > 0 { return false }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if !dominates(s, b) { continue }
+    for j := 0; j < b.succs.n; j++ {
+      if !dominates(s, b.succs.at[j]) || b.succs.at[j] == s { return false }
+    }
+  }
+  return true
+}
+
+fn emit_epilogue(b *Block) {
+  if frame_size > 0 && dominates(frame_at, b) {
+    restore_saved()
+    put_add_imm(SP, SP, frame_size)
+  }
+  put(0xd65f03c0)
+}
+
+fn saved_list(list []int) int {
+  n := 0
+  for r := 0; r < 64; r++ {
+    if saved_mask >> r & 1 != 0 {
+      list[n] = r
+      n++
+    }
+  }
+  return n
+}
+
+fn put_saved(single int, double int) {
+  var list [64]int
+  n := saved_list(list[0:64])
+  for i := 0; i < n; {
+    r := list[i]
+    fp := 0
+    if r >= 32 { fp = 0x4000000 }
+    if i + 1 < n && (r >= 32) == (list[i + 1] >= 32) {
+      op := double
+      if r >= 32 { op = op ^ 0xc4000000 }
+      put(op | i << 15 | (list[i + 1] & 31) << 10 | SP << 5 | r & 31)
+      i += 2
+    } else {
+      put(single | fp | i << 10 | SP << 5 | r & 31)
+      i++
+    }
+  }
+}
+
+fn restore_saved() { put_saved(0xf9400000, 0xa9400000) }

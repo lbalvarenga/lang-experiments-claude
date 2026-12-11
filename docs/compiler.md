@@ -16,27 +16,40 @@ and fails unless stage2 and stage3 are identical. When a change to `src/` breaks
 is the place to look: it contains the new optimizer but was compiled by the simple seed.
 `LGEC=build/stage1 python3 tests/fuzz.py` tests it.
 
-## Pipeline
+## Layout
+
+LGE has no modules: every top-level name is visible everywhere. The directories in `src/` are
+layers instead, in this order, and code only uses its own layer and the ones before it.
+`tests/layers.py` enforces that, along with unique file names.
+
+| Directory | Job |
+|---|---|
+| `support/` | Arenas, options, bit helpers, exact decimal-to-double conversion |
+| `syntax/` | Tokens, syntax tree, lexer, parser |
+| `types/` | The language's types, and the symbols names stand for |
+| `ir/` | SSA values and basic blocks, the control-flow graph, dominators, loops, dead code |
+| `lower/` | Type checking and lowering to IR in one walk. Locals start as stack slots |
+| `opt/` | Optimizations that don't depend on the machine's instructions |
+| `codegen/select/` | Folding into AArch64 operand forms, placement of constants |
+| `codegen/regalloc/` | Block order, liveness, coalescing, assignment, live-range splitting |
+| `codegen/emit/` | Encoding, frames, parallel moves, branches, the ELF file |
+| `verify/` | Consistency checks. Looks at every layer, and any pass may call it |
+
+`main.lge` handles the command line, and `pipeline.lge` has the order the passes run in.
+`lgec -dump name` prints a function's IR after optimization and again after instruction
+selection.
+
+The passes in `opt/`:
 
 | File | Job |
 |---|---|
-| `lex`, `float`, `parse` | Tokens, exact decimal-to-double conversion, syntax tree |
-| `types`, `lower` | Type checking and lowering to IR in one walk. Locals start as stack slots |
-| `ir`, `cfg` | SSA values in basic blocks. Order, dominators, loops, cleanup |
 | `promote` | Stack slots to SSA values |
-| `gvn` | Value numbering, algebraic simplification, division by constants, dead code |
+| `gvn`, `simplify`, `divide`, `known_bits` | Value numbering, algebraic rules, division by constants |
 | `inline` | Inlining, callees first, and expansion of small recursive functions |
-| `memory` | Alias analysis, load elimination, loop-invariant motion, if-conversion, branch joining |
-| `thread` | Branches decided by an earlier test or by the incoming edge |
-| `vector` | NEON vectorization of inner loops, and of outer loops around uniform inner ones |
-| `select` | Folding into AArch64 operand forms, placement of constants |
-| `regalloc` | Liveness, phi coalescing, block frequencies, priority-based register assignment |
-| `split` | Live-range splitting around the allocator |
-| `verify` | Consistency checks between passes, with `-verify` |
-| `emit`, `elf` | Encoding, shrink-wrapped frames, copying of small blocks, the executable |
-
-`main.lge` has the order the passes run in. `lgec -dump name` prints a function's IR after
-optimization and again after instruction selection.
+| `alias`, `loads` | Which accesses can overlap, and removal of redundant loads |
+| `hoist` | Loop-invariant code motion |
+| `if_conversion`, `branch_joining`, `jump_threading` | Fewer and better predicted branches |
+| `vector_analysis`, `vector_widening` | NEON vectorization, also of outer loops around uniform inner ones |
 
 ## Verification
 
@@ -54,7 +67,7 @@ the same with and without it. It can't see well-formed IR that computes the wron
 what the fuzzer is for, and the fuzzer always verifies. `tests/mutants.py` breaks passes on
 purpose and expects the right one to be blamed.
 
-A new pass needs a `verify(f, "name")` after it in `main.lge`.
+A new pass needs a `verify(f, "name")` after it in `pipeline.lge`.
 
 ## Choices worth knowing
 
@@ -70,7 +83,7 @@ A new pass needs a `verify(f, "name")` after it in `main.lge`.
 - **Unallocated constants and stack addresses are recomputed**, not spilled. x16-x18 and v29-v31 are kept free for
   that and for reloading spilled values.
 - **Splitting wraps the allocator instead of living inside it.** When a web finds no register,
-  `split` inserts moves that cut it at the innermost loop around its uses, around a loop that
+  `splitting.lge` inserts moves that cut it at the innermost loop around its uses, around a loop that
   changes it, or before a run of uses between calls, and allocation starts over. Pieces that
   still fail are put back together, and if the estimated cost hasn't gone down, all of them
   are. `lgec -few-regs` leaves five integer and three floating-point registers so that tests

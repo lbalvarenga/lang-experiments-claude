@@ -1,0 +1,48 @@
+// Branches and calls whose targets aren't known yet.
+
+struct Fixup {
+  at int
+  block *Block
+  func *Func
+  next *Fixup
+}
+
+var block_fixups *Fixup
+var call_fixups *Fixup
+
+fn put_branch(op int, to *Block) {
+  fix := new(&pass_arena, Fixup)
+  fix.at = ncode
+  fix.block = to
+  fix.next = block_fixups
+  block_fixups = fix
+  put(op)
+}
+
+fn patch_blocks() {
+  for fix := block_fixups; fix != nil; fix = fix.next {
+    w := code[fix.at] as int
+    d := fix.block.code - fix.at
+    if w & 3 == 2 && w < 1 << 16 {
+      // A switch table entry, tagged with its index.
+      code[fix.at] = ((d + (w >> 2)) * 4) as u32
+      continue
+    }
+    if w >> 26 == 5 {
+      w |= d & 0x3ffffff
+    } else if w & 0x7e000000 == 0x36000000 {
+      if d >= 8192 || d < -8192 { die("test branch is out of range") }
+      w |= (d & 0x3fff) << 5
+    } else {
+      w |= (d & 0x7ffff) << 5
+    }
+    code[fix.at] = w as u32
+  }
+  block_fixups = nil
+}
+
+fn patch_calls() {
+  for fix := call_fixups; fix != nil; fix = fix.next {
+    code[fix.at] = (0x94000000 | (fix.func.code - fix.at) & 0x3ffffff) as u32
+  }
+}

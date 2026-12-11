@@ -1,0 +1,50 @@
+// Syntax tree nodes.
+
+enum {
+  N_INT, N_FLOAT, N_STR, N_BOOL, N_NIL, N_NAME, N_BIN, N_LOGIC, N_UNARY, N_DEREF, N_ADDR, N_CAST,
+  N_INDEX, N_SLICE, N_FIELD, N_CALL, N_SIZEOF, N_NEW, N_MAKE,
+  N_VAR, N_DEFINE, N_ASSIGN, N_EXPR, N_IF, N_FOR, N_SWITCH, N_CASE, N_RETURN, N_BREAK, N_CONTINUE,
+  N_BLOCK,
+  N_TNAME, N_TPTR, N_TSLICE, N_TARRAY,
+  N_CONST, N_ENUM, N_STRUCT, N_FUNC, N_PARAM
+}
+
+// One shape for every syntax node. `list` heads a chain linked by `next`.
+struct Node {
+  kind int
+  op int
+  tok *Token
+  a *Node
+  b *Node
+  c *Node
+  d *Node
+  list *Node
+  next *Node
+  name *Name
+  ival int
+  // Filled in by lowering: the type and the value, or an address as v + off.
+  type *Type
+  v *Value
+  v2 *Value
+  off int
+  root *Sym
+}
+
+struct NodeList {
+  first *Node
+  last *Node
+}
+
+fn append_node(l *NodeList, n *Node) {
+  if l.first == nil { l.first = n } else { l.last.next = n }
+  l.last = n
+}
+
+fn node_at(kind int, tok *Token, a *Node, b *Node) *Node {
+  n := new(&ga, Node)
+  n.kind = kind
+  n.tok = tok
+  n.a = a
+  n.b = b
+  return n
+}

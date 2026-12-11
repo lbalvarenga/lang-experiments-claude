@@ -1,0 +1,102 @@
+// Loads and stores, paired where they touch neighbouring words.
+
+var pair_ok int    // the last instruction may be paired with the next access
+
+fn mem_op(v *Value) int {
+  // size:2 at bit 30, V at bit 26, opc at bit 22
+  if v.op == O_STORE {
+    switch v.mem {
+    case M_U8, M_S8: return 0x38000000
+    case M_U16, M_S16: return 0x78000000
+    case M_32: return 0xb8000000
+    case M_D: return 0xfc000000
+    case M_Q: return 0x3c800000
+    }
+    return 0xf8000000
+  }
+  switch v.mem {
+  case M_U8: return 0x38400000
+  case M_S8: return 0x38c00000
+  case M_U16: return 0x78400000
+  case M_S16: return 0x78c00000
+  case M_32: return 0xb8400000
+  case M_SW: return 0xb8800000
+  case M_D: return 0xfc400000
+  case M_Q: return 0x3cc00000
+  }
+  return 0xf8400000
+}
+
+// Joins two accesses to neighbouring words into ldp or stp.
+fn try_pair(w int) bool {
+  if pair_ok != ncode || ncode == 0 { return false }
+  prev := code[ncode - 1] as int
+  op := w & 0xffc00000
+  if prev & 0xffc00000 != op || (prev >> 5 & 31) != (w >> 5 & 31) { return false }
+  pair := 0
+  switch op {
+  case 0xf9400000: pair = 0xa9400000
+  case 0xf9000000: pair = 0xa9000000
+  case 0xfd400000: pair = 0x6d400000
+  case 0xfd000000: pair = 0x6d000000
+  case 0xb9400000: pair = 0x29400000
+  case 0xb9000000: pair = 0x29000000
+  case 0x3dc00000: pair = 0xad400000
+  case 0x3d800000: pair = 0xad000000
+  default: return false
+  }
+  a := prev & 31
+  b := w & 31
+  i := prev >> 10 & 4095
+  j := w >> 10 & 4095
+  is_load := op & 0x400000 != 0
+  is_float := op & 0x4000000 != 0
+  if is_load && (a == b || !is_float && a == (w >> 5 & 31)) { return false }
+  if j == i - 1 {
+    t := a
+    a = b
+    b = t
+    i = j
+  } else if j != i + 1 {
+    return false
+  }
+  if i > 63 { return false }
+  code[ncode - 1] = (pair | i << 15 | b << 10 | (w & 0x3e0) | a) as u32
+  pair_ok = 0
+  return true
+}
+
+fn emit_memory(v *Value) {
+  k := address_arg(v)
+  size := mem_size(v.mem)
+  op := mem_op(v)
+  base := v.args[k]
+  off := v.imm
+  rn := SP
+  rm := -1
+  if base.op == O_SLOT && is_frame_access(v, k) { off += slot_offset(base) } else { rn = use(base) }
+  if v.args.len == k + 2 { rm = use(v.args[k + 1]) }
+  rt := 0
+  if v.op == O_STORE { rt = use(v.args[0]) } else { rt = def(v) }
+  if rm >= 0 {
+    option := 3
+    if v.sh == SH_SXTW { option = 6 }
+    s := 0
+    if v.amt > 0 { s = 1 }
+    op3(op | 0x200800 | option << 13 | s << 12, rt, rn, rm)
+    return
+  }
+  if off >= 0 && off & (size - 1) == 0 && off / size < 4096 {
+    w := op | 1 << 24 | off / size << 10 | rn << 5 | rt
+    if try_pair(w) { return }
+    put(w)
+    pair_ok = ncode
+    return
+  }
+  if off >= -256 && off < 256 {
+    put(op | (off & 511) << 12 | rn << 5 | rt)
+    return
+  }
+  put_add_imm(18, rn, off)
+  put(op | 1 << 24 | 18 << 5 | rt)
+}

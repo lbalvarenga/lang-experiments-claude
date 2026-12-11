@@ -1,0 +1,78 @@
+// Webs: values that share a register, and the positions where they're live.
+
+struct Seg {
+  from int
+  to int
+  next *Seg
+}
+
+struct Web {
+  segs *Seg
+  id int
+  fp bool
+  quad bool       // needs all 128 bits kept
+  weight int
+  priority int
+  avoid int       // registers that something overwrites while it's live
+  reg int         // -1 when it has none
+  slot int        // frame slot index, or -1
+  remat *Value    // the constant it holds, if that's all it holds
+  pref [32]int
+  merged *Web
+  phi *Web        // another web it would like to share a register with
+}
+
+var webs []*Web
+var nwebs int
+
+fn web_of(v *Value) *Web {
+  w := v.web
+  if w == nil { return nil }
+  for w.merged != nil { w = w.merged }
+  return w
+}
+
+// Whether operand i of v is read from a register.
+fn in_register(v *Value, i int) bool {
+  a := v.args[i]
+  if a.block == nil { return false }
+  return !(a.op == O_SLOT && is_frame_access(v, i))
+}
+
+fn is_frame_access(v *Value, i int) bool {
+  if v.op != O_LOAD && v.op != O_STORE { return false }
+  k := address_arg(v)
+  return i == k && v.args.len == k + 1
+}
+
+fn new_web(v *Value) {
+  w := new(&pass_arena, Web)
+  w.id = nwebs
+  w.reg = -1
+  w.slot = -1
+  w.fp = v.type == MD || v.type == MQ
+  w.quad = v.type == MQ
+  if v.op == O_CONST || v.op == O_FCONST || v.op == O_SLOT { w.remat = v }
+  v.web = w
+  webs[nwebs] = w
+  nwebs++
+}
+
+fn add_range(v *Value, from int, to int) {
+  w := v.web
+  s := w.segs
+  if s != nil && s.from <= to {
+    if from < s.from { s.from = from }
+    if to > s.to { s.to = to }
+    return
+  }
+  n := new(&pass_arena, Seg)
+  n.from = from
+  n.to = to
+  n.next = s
+  w.segs = n
+}
+
+fn define_at(v *Value, at int) {
+  if v.web.segs == nil { add_range(v, at, at + 1) } else { v.web.segs.from = at }
+}

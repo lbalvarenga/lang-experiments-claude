@@ -1,0 +1,139 @@
+// Making values and blocks, and linking them together.
+
+fn push_block(l *Blocks, b *Block) {
+  if l.n == l.at.len {
+    cap := l.n * 2
+    if cap == 0 { cap = 4 }
+    at := make(&ga, *Block, cap)
+    for i := 0; i < l.n; i++ { at[i] = l.at[i] }
+    l.at = at
+  }
+  l.at[l.n] = b
+  l.n++
+}
+
+fn push_value(l *Values, v *Value) {
+  if l.n == l.at.len {
+    cap := l.n * 2
+    if cap == 0 { cap = 8 }
+    at := make(&ga, *Value, cap)
+    for i := 0; i < l.n; i++ { at[i] = l.at[i] }
+    l.at = at
+  }
+  l.at[l.n] = v
+  l.n++
+}
+
+fn new_block() *Block {
+  b := new(&ga, Block)
+  b.id = F.nblocks
+  F.nblocks++
+  return b
+}
+
+fn add_edge(from *Block, to *Block) {
+  push_block(&from.succs, to)
+  push_block(&to.preds, from)
+}
+
+fn new_value(op int, type int, nargs int) *Value {
+  v := new(&ga, Value)
+  v.op = op
+  v.type = type
+  v.id = F.nvalues
+  F.nvalues++
+  if nargs > 0 { v.args = make(&ga, *Value, nargs) }
+  return v
+}
+
+fn value1(op int, type int, a *Value) *Value {
+  v := new_value(op, type, 1)
+  v.args[0] = a
+  return v
+}
+
+fn value2(op int, type int, a *Value, b *Value) *Value {
+  v := new_value(op, type, 2)
+  v.args[0] = a
+  v.args[1] = b
+  return v
+}
+
+fn value3(op int, type int, a *Value, b *Value, c *Value) *Value {
+  v := new_value(op, type, 3)
+  v.args[0] = a
+  v.args[1] = b
+  v.args[2] = c
+  return v
+}
+
+// Constants aren't placed in blocks until instruction selection needs them in
+// a register. An MW constant is stored sign-extended.
+fn const_value(type int, x int) *Value {
+  v := new_value(O_CONST, type, 0)
+  v.imm = x
+  if type == MW { v.imm = x as i32 as int }
+  return v
+}
+
+fn fconst_value(bits int) *Value {
+  v := new_value(O_FCONST, MD, 0)
+  v.imm = bits
+  return v
+}
+
+fn append(b *Block, v *Value) *Value {
+  v.block = b
+  v.prev = b.last
+  v.next = nil
+  if b.last == nil { b.first = v } else { b.last.next = v }
+  b.last = v
+  return v
+}
+
+fn prepend(b *Block, v *Value) *Value {
+  if b.first == nil { return append(b, v) }
+  return insert_before(b.first, v)
+}
+
+fn insert_before(at *Value, v *Value) *Value {
+  b := at.block
+  v.block = b
+  v.next = at
+  v.prev = at.prev
+  if at.prev == nil { b.first = v } else { at.prev.next = v }
+  at.prev = v
+  return v
+}
+
+fn unlink(v *Value) {
+  b := v.block
+  if v.prev == nil { b.first = v.next } else { v.prev.next = v.next }
+  if v.next == nil { b.last = v.prev } else { v.next.prev = v.prev }
+  v.block = nil
+}
+
+// Turns v into an alias of x. Users see through it with resolve().
+fn replace(v *Value, x *Value) {
+  v.op = O_COPY
+  v.args = make(&ga, *Value, 1)
+  v.args[0] = x
+}
+
+fn resolve(v *Value) *Value {
+  for v.op == O_COPY { v = v.args[0] }
+  return v
+}
+
+fn clone_value(v *Value) *Value {
+  c := new_value(v.op, v.type, v.args.len)
+  c.imm = v.imm
+  c.cond = v.cond
+  c.wide = v.wide
+  c.mem = v.mem
+  c.lane = v.lane
+  c.alias = v.alias
+  c.root = v.root
+  c.func = v.func
+  return c
+}

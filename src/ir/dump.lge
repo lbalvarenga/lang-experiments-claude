@@ -1,0 +1,107 @@
+// Text form of the IR, for -dump and the verifier.
+
+fn nth_word(words str, n int) str {
+  i := 0
+  for ; n > 0; n-- {
+    for words[i] != ' ' { i++ }
+    i++
+  }
+  end := i
+  for words[end] != ' ' { end++ }
+  return words[i:end]
+}
+
+// In the order of the O_ enum.
+fn op_name(op int) str {
+  switch op / 22 {
+  case 0: return nth_word("copy const fconst param phi slot add sub mul sdiv udiv srem urem and or xor shl shr sar ror mulhu mulhs ", op % 22)
+  case 1: return nth_word("neg not clz rbit sext zext32 trunc icmp fcmp select fadd fsub fmul fdiv fneg fabs fsqrt itof utof ftoi ftou fbits ", op % 22)
+  }
+  return nth_word("bitsf madd msub bic orn ubfx fmadd fmsub fnmsub csel move vdup vsum load store call res2 syscall ", op % 22)
+}
+
+fn dump_ref(v *Value) {
+  v = resolve(v)
+  if v.op == O_CONST {
+    print(" #")
+    print_int(v.imm)
+    return
+  }
+  print(" v")
+  print_int(v.id)
+}
+
+fn dump_value(v *Value) {
+  print("    v")
+  print_int(v.id)
+  print(":")
+  print("vwxdq"[v.type:v.type + 1])
+  print(" = ")
+  print(op_name(v.op))
+  for i := 0; i < v.args.len; i++ { dump_ref(v.args[i]) }
+  if v.func != nil {
+    print(" ")
+    print(v.func.name.s)
+  }
+  if v.imm != 0 || v.op == O_CONST {
+    print(" imm=")
+    print_int(v.imm)
+  }
+  if v.op == O_ICMP || v.op == O_FCMP || v.op == O_CSEL {
+    print(" cond=")
+    print_int(v.cond)
+  }
+  if v.amt != 0 || v.sh != 0 {
+    print(" sh=")
+    print_int(v.sh)
+    print(":")
+    print_int(v.amt)
+  }
+  if v.op == O_LOAD || v.op == O_STORE {
+    print(" mem=")
+    print_int(v.mem)
+  }
+  print("\n")
+}
+
+fn dump_func(f *Func, stage str) {
+  print("== ")
+  print(f.name.s)
+  print(" ")
+  print(stage)
+  print("\n")
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    print("  b")
+    print_int(b.id)
+    print(" depth=")
+    print_int(b.depth)
+    print(" <-")
+    for j := 0; j < b.preds.n; j++ {
+      print(" b")
+      print_int(b.preds.at[j].id)
+    }
+    print("\n")
+    for v := b.first; v != nil; v = v.next { dump_value(v) }
+    switch b.kind {
+    case B_JUMP: print("    jump")
+    case B_BRANCH: print("    branch")
+    case B_SWITCH: print("    switch")
+    case B_RET: print("    ret")
+    case B_TRAP: print("    trap")
+    }
+    for j := 0; j < b.ctl.len; j++ { dump_ref(b.ctl[j]) }
+    if b.kind == B_BRANCH && b.fused != BR_BOOL {
+      print(" cond=")
+      print_int(b.cond)
+      print(" imm=")
+      print_int(b.imm)
+    }
+    print(" ->")
+    for j := 0; j < b.succs.n; j++ {
+      print(" b")
+      print_int(b.succs.at[j].id)
+    }
+    print("\n")
+  }
+}

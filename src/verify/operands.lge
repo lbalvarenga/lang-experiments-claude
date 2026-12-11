@@ -1,0 +1,268 @@
+// Operand counts, types and immediates.
+
+fn is_int_type(t int) bool { return t == MW || t == MX }
+
+// Whether an operand of type `has` can be read as `want`. Selection lets
+// 64-bit instructions read an MW directly, since its upper half is zero, and
+// 32-bit ones ignore the upper half of an MX.
+fn type_fits(a *Value, want int) bool {
+  if a.type == want { return !(want == MX && a.type != MX) }
+  if verify_stage == STAGE_GENERIC || !is_int_type(want) || !is_int_type(a.type) { return false }
+  // As an MW this constant's upper half isn't the sign extension it stands for.
+  return !(want == MX && a.op == O_CONST && a.imm < 0)
+}
+
+fn want_args(v *Value, low int, high int) {
+  if v.args.len < low || v.args.len > high { broken(v.block, v, "wrong number of operands") }
+}
+
+fn want_type(v *Value, i int, type int) {
+  if i < v.args.len && !type_fits(resolve(v.args[i]), type) { broken(v.block, v, "operand has the wrong type") }
+}
+
+fn want_all(v *Value, type int) {
+  for i := 0; i < v.args.len; i++ { want_type(v, i, type) }
+}
+
+fn want_result(v *Value, ok bool) {
+  if !ok { broken(v.block, v, "result has the wrong type") }
+}
+
+fn want_imm(v *Value, ok bool) {
+  if !ok { broken(v.block, v, "immediate can't be encoded") }
+}
+
+fn lane_bits(lane int) int {
+  if lane == L_F { return 64 }
+  return 8 << lane
+}
+
+fn verify_vector(v *Value) {
+  switch v.op {
+  case O_VDUP:
+    want_args(v, 1, 1)
+    a := resolve(v.args[0])
+    if v.lane == L_F && a.type != MD && !is_const_of(a, 0) || v.lane != L_F && !is_int_type(a.type) {
+      broken(v.block, v, "lane doesn't match the operand")
+    }
+    return
+  case O_LOAD:
+    verify_access(v, 1)
+    return
+  case O_SHL, O_SHR, O_SAR:
+    want_args(v, 1, 1)
+    want_imm(v, v.imm > 0 && v.imm < lane_bits(v.lane))
+  case O_PHI, O_MOVE: {}
+  case O_NEG, O_FNEG, O_FABS, O_FSQRT: want_args(v, 1, 1)
+  case O_MADD, O_FMADD, O_FMSUB:
+    want_args(v, 3, 3)
+    if v.sh != 0 || v.amt != 0 { broken(v.block, v, "vectors have no operand modifiers") }
+  case O_ADD, O_SUB, O_MUL, O_AND, O_OR, O_XOR, O_FADD, O_FSUB, O_FMUL, O_FDIV: want_args(v, 2, 2)
+  default: broken(v.block, v, "no such vector operation")
+  }
+  want_all(v, MQ)
+  if v.op == O_PHI || v.op == O_MOVE { return }
+  if (v.op >= O_FADD && v.op <= O_FSQRT || v.op == O_FMADD || v.op == O_FMSUB) != (v.lane == L_F) {
+    broken(v.block, v, "wrong kind of lanes")
+  }
+  for i := 0; i < v.args.len; i++ {
+    a := resolve(v.args[i])
+    if a.op != O_PHI && a.op != O_MOVE && a.op != O_LOAD && lane_bits(a.lane) != lane_bits(v.lane) {
+      broken(v.block, v, "operand has lanes of another size")
+    }
+  }
+}
+
+fn memory_type(mem int) int {
+  switch mem {
+  case M_64, M_SW: return MX
+  case M_D: return MD
+  case M_Q: return MQ
+  }
+  return MW
+}
+
+// `fixed` operands come before a possible index register.
+fn verify_access(v *Value, fixed int) {
+  high := fixed
+  if verify_stage != STAGE_GENERIC { high++ }
+  want_args(v, fixed, high)
+  want_type(v, fixed - 1, MX)
+  if v.op == O_LOAD { want_result(v, v.type == memory_type(v.mem)) } else { want_type(v, 0, memory_type(v.mem)) }
+  if verify_stage == STAGE_GENERIC { return }
+  size := mem_size(v.mem)
+  if v.args.len > fixed {
+    if v.sh != SH_SXTW { want_type(v, fixed, MX) }
+    want_imm(v, v.imm == 0 && (v.amt == 0 || v.amt == log2(size)))
+  } else if resolve(v.args[fixed - 1]).op != O_SLOT {
+    want_imm(v, fits_offset(v.imm, size))
+  }
+}
+
+fn verify_call(v *Value) {
+  f := v.func
+  if f == nil { broken(v.block, v, "call to nothing") }
+  want_args(v, f.words, f.words)
+  want_result(v, v.type == machine_type(f.ret))
+  word := 0
+  for i := 0; i < f.params.len; i++ {
+    t := f.params[i]
+    if t.kind == TY_SLICE {
+      want_type(v, word, MX)
+      want_type(v, word + 1, MX)
+    } else {
+      // The callee relies on the upper half of an MW being zero.
+      want_type(v, word, machine_type(t))
+      if machine_type(t) == MW && resolve(v.args[word]).type != MW { broken(v.block, v, "upper half isn't clean") }
+    }
+    word += type_words(t)
+  }
+}
+
+// Arithmetic whose last operand may be an immediate or carry a shift.
+fn verify_arith(v *Value) {
+  low := 2
+  if verify_stage != STAGE_GENERIC { low = 1 }
+  want_args(v, low, 2)
+  want_result(v, is_int_type(v.type))
+  want_type(v, 0, v.type)
+  if v.sh != SH_SXTW { want_type(v, 1, v.type) }
+  bits := type_bits(v.type)
+  if v.amt != 0 { want_imm(v, v.args.len == 2 && v.amt > 0 && v.amt < bits) }
+  if v.args.len == 2 { return }
+  switch v.op {
+  case O_ADD, O_SUB: want_imm(v, fits_arith(v.imm))
+  case O_AND, O_OR, O_XOR: want_imm(v, encode_mask(v.imm, bits) >= 0)
+  case O_SHL, O_SHR, O_SAR, O_ROR: want_imm(v, v.imm >= 0 && v.imm < bits)
+  default: broken(v.block, v, "has no immediate form")
+  }
+}
+
+fn verify_compare(v *Value, first int) {
+  type := MW
+  if v.wide { type = MX }
+  if v.test == BR_FCMP || v.op == O_FCMP { type = MD }
+  for i := first; i < v.args.len; i++ { want_type(v, i, type) }
+  if v.args.len == first + 1 && type != MD {
+    bits := 32
+    if v.wide { bits = 64 }
+    if v.test == BR_TST { want_imm(v, encode_mask(v.imm, bits) >= 0) } else { want_imm(v, fits_compare(v.imm)) }
+  }
+}
+
+fn verify_types(v *Value) {
+  if v.op >= O_MADD && v.op <= O_MOVE && verify_stage == STAGE_GENERIC {
+    broken(v.block, v, "only exists after selection")
+  }
+  if v.type == MQ {
+    verify_vector(v)
+    return
+  }
+  switch v.op {
+  case O_PHI:
+    want_result(v, v.type != MV)
+    want_all(v, v.type)
+    for i := 0; i < v.args.len; i++ {
+      if v.type == MW && resolve(v.args[i]).type != MW { broken(v.block, v, "upper half isn't clean") }
+    }
+  case O_MOVE:
+    want_args(v, 1, 1)
+    if v.type != resolve(v.args[0]).type { broken(v.block, v, "move changes the type") }
+  case O_ADD, O_SUB, O_AND, O_OR, O_XOR, O_SHL, O_SHR, O_SAR, O_ROR: verify_arith(v)
+  case O_MUL, O_SDIV, O_UDIV, O_SREM, O_UREM, O_MULHU, O_MULHS, O_BIC, O_ORN:
+    want_args(v, 2, 2)
+    want_result(v, is_int_type(v.type) && (v.type == MX || v.op != O_MULHU && v.op != O_MULHS))
+    want_all(v, v.type)
+  case O_MADD, O_MSUB:
+    want_args(v, 3, 3)
+    want_result(v, is_int_type(v.type))
+    want_all(v, v.type)
+  case O_NEG, O_NOT, O_UBFX:
+    want_args(v, 1, 1)
+    want_result(v, is_int_type(v.type))
+    want_all(v, v.type)
+    if v.op == O_UBFX { want_imm(v, v.imm >= 0 && v.amt > 0 && v.imm + v.amt <= type_bits(v.type)) }
+  case O_CLZ, O_RBIT:
+    want_args(v, 1, 1)
+    want_result(v, v.type == MX)
+    want_all(v, MX)
+  case O_SEXT:
+    want_args(v, 1, 1)
+    want_all(v, MW)
+    want_result(v, v.type == MX && v.imm == 32 || v.type == MW && (v.imm == 8 || v.imm == 16))
+  case O_ZEXT32:
+    want_args(v, 1, 1)
+    want_all(v, MW)
+    want_result(v, v.type == MX)
+  case O_TRUNC:
+    want_args(v, 1, 1)
+    want_all(v, MX)
+    want_result(v, v.type == MW)
+  case O_ICMP, O_FCMP:
+    low := 2
+    if v.op == O_ICMP && verify_stage != STAGE_GENERIC { low = 1 }
+    want_args(v, low, 2)
+    want_result(v, v.type == MW)
+    verify_compare(v, 0)
+  case O_SELECT:
+    want_args(v, 3, 3)
+    want_type(v, 0, MW)
+    want_type(v, 1, v.type)
+    want_type(v, 2, v.type)
+  case O_CSEL:
+    want_args(v, 3, 4)
+    want_type(v, 0, v.type)
+    want_type(v, 1, v.type)
+    verify_compare(v, 2)
+  case O_FADD, O_FSUB, O_FMUL, O_FDIV:
+    want_args(v, 2, 2)
+    want_result(v, v.type == MD)
+    want_all(v, MD)
+  case O_FNEG, O_FABS, O_FSQRT:
+    want_args(v, 1, 1)
+    want_result(v, v.type == MD)
+    want_all(v, MD)
+  case O_FMADD, O_FMSUB, O_FNMSUB:
+    want_args(v, 3, 3)
+    want_result(v, v.type == MD)
+    want_all(v, MD)
+  case O_ITOF, O_UTOF:
+    want_args(v, 1, 1)
+    want_result(v, v.type == MD)
+    if v.wide { want_all(v, MX) } else { want_all(v, MW) }
+  case O_FTOI, O_FTOU:
+    want_args(v, 1, 1)
+    want_result(v, v.wide && v.type == MX || !v.wide && v.type == MW)
+    want_all(v, MD)
+  case O_FBITS:
+    want_args(v, 1, 1)
+    want_result(v, v.type == MX)
+    want_all(v, MD)
+  case O_BITSF:
+    want_args(v, 1, 1)
+    want_result(v, v.type == MD)
+    want_all(v, MX)
+  case O_VSUM:
+    want_args(v, 1, 1)
+    want_all(v, MQ)
+    want_result(v, v.lane == L_S && v.type == MW || v.lane == L_D && v.type == MX)
+  case O_LOAD: verify_access(v, 1)
+  case O_STORE: verify_access(v, 2)
+  case O_CALL: verify_call(v)
+  case O_SYSCALL:
+    want_args(v, 7, 7)
+    want_all(v, MX)
+  case O_CONST, O_FCONST, O_PARAM, O_SLOT: want_args(v, 0, 0)
+  case O_RES2: want_result(v, v.type == MX && resolve(v.args[0]).func.ret.kind == TY_SLICE)
+  default: broken(v.block, v, "no such operation")
+  }
+}
+
+fn verify_return(b *Block) {
+  for j := 0; j < b.ctl.len; j++ {
+    type := MX
+    if j == 0 && F.ret.kind != TY_SLICE { type = machine_type(F.ret) }
+    a := resolve(b.ctl[j])
+    if !type_fits(a, type) || type == MW && a.type != MW { broken(b, a, "returns the wrong type") }
+  }
+}

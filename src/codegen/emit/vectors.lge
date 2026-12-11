@@ -1,0 +1,85 @@
+// NEON instructions.
+
+fn lane_size(v *Value) int {
+  if v.lane == L_F { return 3 }
+  return v.lane
+}
+
+fn emit_splat(v *Value) {
+  a := v.args[0]
+  if a.block == nil && a.imm == 0 {
+    put(0x6f00e400 | def(v))
+    return
+  }
+  if a.type == MD {
+    rn := use(a)
+    op3(0x4e080400, def(v), rn, 0)
+    return
+  }
+  rn := use(a)
+  put(0x4e000c00 | 1 << (16 + lane_size(v)) | rn << 5 | def(v))
+}
+
+fn emit_sum(v *Value) {
+  rn := use(v.args[0])
+  if v.lane == L_D {
+    op3(0x5ef1b800, 29, rn, 0)
+    op3(0x9e660000, def(v), 29, 0)
+  } else {
+    op3(0x4eb1b800, 29, rn, 0)
+    op3(0x1e260000, def(v), 29, 0)
+  }
+}
+
+// The destination doubles as the addend.
+fn emit_accumulate(v *Value, op int) {
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  ra := use(v.args[2])
+  rd := def(v)
+  t := rd
+  if rd != ra && (rd == rn || rd == rm) {
+    t = 31
+    for t == rn || t == rm { t-- }
+  }
+  if t != ra { op3(0x4ea01c00, t, ra, ra) }
+  op3(op, t, rn, rm)
+  if t != rd { op3(0x4ea01c00, rd, t, t) }
+}
+
+fn emit_vector_shift(v *Value) {
+  bits := 8 << v.lane
+  rn := use(v.args[0])
+  switch v.op {
+  case O_SHL: put(0x4f005400 | (bits + v.imm) << 16 | rn << 5 | def(v))
+  case O_SHR: put(0x6f000400 | (bits * 2 - v.imm) << 16 | rn << 5 | def(v))
+  case O_SAR: put(0x4f000400 | (bits * 2 - v.imm) << 16 | rn << 5 | def(v))
+  }
+}
+
+fn emit_vector(v *Value) {
+  size := lane_size(v) << 22
+  switch v.op {
+  case O_VDUP: emit_splat(v)
+  case O_ADD: emit_binary(v, 0x4e208400 | size)
+  case O_SUB: emit_binary(v, 0x6e208400 | size)
+  case O_MUL: emit_binary(v, 0x4e209c00 | size)
+  case O_AND: emit_binary(v, 0x4e201c00)
+  case O_OR: emit_binary(v, 0x4ea01c00)
+  case O_XOR: emit_binary(v, 0x6e201c00)
+  case O_NEG: emit_unary(v, 0x6e20b800 | size)
+  case O_SHL, O_SHR, O_SAR: emit_vector_shift(v)
+  case O_FADD: emit_binary(v, 0x4e60d400)
+  case O_FSUB: emit_binary(v, 0x4ee0d400)
+  case O_FMUL: emit_binary(v, 0x6e60dc00)
+  case O_FDIV: emit_binary(v, 0x6e60fc00)
+  case O_FNEG: emit_unary(v, 0x6ee0f800)
+  case O_FABS: emit_unary(v, 0x4ee0f800)
+  case O_FSQRT: emit_unary(v, 0x6ee1f800)
+  case O_FMADD: emit_accumulate(v, 0x4e60cc00)
+  case O_FMSUB: emit_accumulate(v, 0x4ee0cc00)
+  case O_MADD: emit_accumulate(v, 0x4e209400 | size)
+  default: die("cannot encode this vector operation")
+  }
+  finish(v)
+}

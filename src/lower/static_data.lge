@@ -1,0 +1,20 @@
+// Where variables and string literals are placed, and their initial contents.
+
+const DATA_BASE = 0x10000000
+const BSS_BASE = 0x20000000
+
+var data []u8
+var ndata int
+var bss_end int
+
+fn add_data(s str) int {
+  for ndata + s.len + 1 > data.len {
+    bigger := make(&ga, u8, data.len * 2 + 4096)
+    mem_copy(bigger.ptr, data.ptr, ndata)
+    data = bigger
+  }
+  at := ndata
+  for i := 0; i < s.len; i++ { data[at + i] = s[i] }
+  ndata += s.len + 1
+  return DATA_BASE + at
+}

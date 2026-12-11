@@ -38,8 +38,8 @@ Needs an AArch64 Linux machine with GCC, make and Python 3. The benchmarks also 
 |---|---|
 | `docs/` | [Grammar](docs/grammar.ebnf), [language](docs/language.md), [compiler](docs/compiler.md), [benchmarks](docs/benchmarks.md) |
 | `seed/` | Bootstrap compiler in C |
-| `src/` | The compiler, in LGE |
+| `src/` | The compiler, in LGE, one directory per stage |
 | `lib/` | Arenas, output, files and program startup |
-| `tests/` | Test runner, fuzzer and test-case reducer |
+| `tests/` | Test runner, fuzzer, test-case reducer, and checks of the verifier and of `src/` |
 | `editors/` | [VS Code extension](editors/vscode/README.md) |
 | `bench/` | Benchmark programs in C and LGE, and the harness |

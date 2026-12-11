@@ -1,0 +1,294 @@
+// Algebraic simplification. Each rule returns an equivalent value, or v itself.
+
+fn invert_compare(v *Value) *Value {
+  r := value2(v.op, MW, v.args[0], v.args[1])
+  r.cond = v.cond ^ 1
+  r.wide = v.wide
+  return visit_new(r)
+}
+
+fn is_rotate(a *Value, b *Value, bits int) bool {
+  return a.op == O_SHL && b.op == O_SHR && a.args[0] == b.args[0] && is_const(a.args[1]) &&
+         is_const(b.args[1]) && a.args[1].imm + b.args[1].imm == bits
+}
+
+fn simplify_add(v *Value, a *Value, b *Value) *Value {
+  type := v.type
+  if is_const(b) {
+    if b.imm == 0 { return a }
+    if a.op == O_ADD && is_const(a.args[1]) { return make_imm(O_ADD, type, a.args[0], a.args[1].imm + b.imm) }
+    return v
+  }
+  if a.op == O_NEG { return make2(O_SUB, type, b, a.args[0]) }
+  if b.op == O_NEG { return make2(O_SUB, type, a, b.args[0]) }
+  if b.op == O_SUB && b.args[1] == a { return b.args[0] }
+  if a.op == O_SUB && a.args[1] == b { return a.args[0] }
+  // Constants float outwards, where loads and stores can absorb them, but not
+  // back into a loop from which their sum was hoisted.
+  if a.op == O_ADD && is_const(a.args[1]) && a.block.depth >= v.block.depth {
+    return make_imm(O_ADD, type, make2(O_ADD, type, a.args[0], b), a.args[1].imm)
+  }
+  if b.op == O_ADD && is_const(b.args[1]) && b.block.depth >= v.block.depth {
+    return make_imm(O_ADD, type, make2(O_ADD, type, a, b.args[0]), b.args[1].imm)
+  }
+  return v
+}
+
+fn simplify_sub(v *Value, a *Value, b *Value) *Value {
+  type := v.type
+  if is_const(b) { return make_imm(O_ADD, type, a, -b.imm) }
+  if a == b { return const_value(type, 0) }
+  if is_const_of(a, 0) { return make1(O_NEG, type, b) }
+  if b.op == O_NEG { return make2(O_ADD, type, a, b.args[0]) }
+  if a.op == O_ADD && a.args[0] == b { return a.args[1] }
+  if a.op == O_ADD && a.args[1] == b { return a.args[0] }
+  if a.op == O_ADD && is_const(a.args[1]) {
+    return make_imm(O_ADD, type, make2(O_SUB, type, a.args[0], b), a.args[1].imm)
+  }
+  if b.op == O_ADD && is_const(b.args[1]) {
+    return make_imm(O_ADD, type, make2(O_SUB, type, a, b.args[0]), -b.args[1].imm)
+  }
+  return v
+}
+
+fn simplify_mul(v *Value, a *Value, b *Value) *Value {
+  if !is_const(b) { return v }
+  type := v.type
+  if b.imm == 0 { return b }
+  if b.imm == 1 { return a }
+  if b.imm == -1 { return make1(O_NEG, type, a) }
+  if is_pow2(b.imm) { return make_imm(O_SHL, type, a, log2(b.imm)) }
+  if a.op == O_MUL && is_const(a.args[1]) { return make_imm(O_MUL, type, a.args[0], a.args[1].imm * b.imm) }
+  if a.op == O_ADD && is_const(a.args[1]) {
+    return make_imm(O_ADD, type, make_imm(O_MUL, type, a.args[0], b.imm), a.args[1].imm * b.imm)
+  }
+  if gvn_late { return expand_mul(v, a, b.imm) }
+  return v
+}
+
+fn simplify_and(v *Value, a *Value, b *Value) *Value {
+  if a == b { return a }
+  if !is_const(b) { return v }
+  if b.imm == 0 { return b }
+  if low_mask(max_bits(a, 4)) & ~b.imm == 0 { return a }
+  if v.type == MW && b.imm == -1 { return a }
+  if a.op == O_AND && is_const(a.args[1]) { return make_imm(O_AND, v.type, a.args[0], a.args[1].imm & b.imm) }
+  return v
+}
+
+fn simplify_shift(v *Value, a *Value, b *Value) *Value {
+  if !is_const(b) { return v }
+  type := v.type
+  bits := type_bits(type)
+  c := b.imm & (bits - 1)
+  if c == 0 { return a }
+  if c != b.imm { return make_imm(v.op, type, a, c) }
+  if v.op == O_SAR && max_bits(a, 4) < bits { return make_imm(O_SHR, type, a, c) }
+  if v.op == O_SHR && max_bits(a, 4) <= c { return const_value(type, 0) }
+  if v.op == O_SHL && a.op == O_ADD && is_const(a.args[1]) {
+    return make_imm(O_ADD, type, make_imm(O_SHL, type, a.args[0], c), a.args[1].imm << c)
+  }
+  if a.args.len < 2 || !is_const(a.args[1]) { return v }
+  inner := a.args[1].imm
+  if a.op == v.op && v.op != O_ROR {
+    if inner + c < bits { return make_imm(v.op, type, a.args[0], inner + c) }
+    if v.op == O_SAR { return make_imm(O_SAR, type, a.args[0], bits - 1) }
+    return const_value(type, 0)
+  }
+  if v.op == O_SHR && a.op == O_SHL && inner == c {
+    return make_imm(O_AND, type, a.args[0], low_mask(bits - c))
+  }
+  if v.op == O_SHL && a.op == O_SHR && inner == c {
+    return make_imm(O_AND, type, a.args[0], low_mask(bits) & ~low_mask(c))
+  }
+  return v
+}
+
+fn simplify_compare(v *Value, a *Value, b *Value) *Value {
+  if is_const(a) && !is_const(b) {
+    v.args[0] = b
+    v.args[1] = a
+    v.cond = swap_cond(v.cond)
+    return simplify_compare(v, b, a)
+  }
+  if is_const(a) && is_const(b) {
+    r := 0
+    if eval_cond(v.cond, a.imm, b.imm) { r = 1 }
+    return const_value(MW, r)
+  }
+  if a == b {
+    r := 0
+    if eval_cond(v.cond, 0, 0) { r = 1 }
+    return const_value(MW, r)
+  }
+  equality := v.cond == C_EQ || v.cond == C_NE
+  if !is_const(b) { return v }
+  if equality {
+    if b.imm == 0 && (a.op == O_ICMP || a.op == O_FCMP) {
+      if v.cond == C_NE { return a }
+      return invert_compare(a)
+    }
+    if b.imm == 1 && (a.op == O_ICMP || a.op == O_FCMP) {
+      if v.cond == C_EQ { return a }
+      return invert_compare(a)
+    }
+    if a.op == O_SUB && b.imm == 0 {
+      v.args[0] = a.args[0]
+      v.args[1] = a.args[1]
+      return v
+    }
+    if a.op == O_ADD && is_const(a.args[1]) {
+      v.args[0] = a.args[0]
+      v.args[1] = const_value(b.type, b.imm - a.args[1].imm)
+      return v
+    }
+    // Whether x % 2^k is zero doesn't depend on the sign of x.
+    if a.op == O_SREM && b.imm == 0 && is_const(a.args[1]) && is_pow2(a.args[1].imm) {
+      v.args[0] = make_imm(O_AND, a.type, a.args[0], a.args[1].imm - 1)
+      return v
+    }
+    if b.imm & low_mask(type_bits(a.type)) & ~low_mask(max_bits(a, 4)) != 0 {
+      if v.cond == C_NE { return const_value(MW, 1) }
+      return const_value(MW, 0)
+    }
+    return v
+  }
+  if b.imm == 0 {
+    if v.cond == C_LO { return const_value(MW, 0) }
+    if v.cond == C_HS { return const_value(MW, 1) }
+    if max_bits(a, 4) < type_bits(a.type) {
+      if v.cond == C_LT { return const_value(MW, 0) }
+      if v.cond == C_GE { return const_value(MW, 1) }
+    }
+  }
+  return v
+}
+
+fn simplify_float(v *Value, a *Value, b *Value) *Value {
+  switch v.op {
+  case O_FMUL: if b.op == O_FCONST && b.imm == 0x3ff << 52 { return a }
+  case O_FDIV:
+    if b.op == O_FCONST && b.imm & ((1 << 52) - 1) == 0 {
+      // Dividing by a power of two is multiplying by its reciprocal.
+      e := (b.imm >> 52) & 2047
+      if e > 1 && e < 2045 {
+        return make2(O_FMUL, MD, a, fconst_value((b.imm & (1 << 63)) | ((2046 - e) << 52)))
+      }
+    }
+  case O_FADD:
+    if b.op == O_FNEG { return make2(O_FSUB, MD, a, b.args[0]) }
+    if a.op == O_FNEG { return make2(O_FSUB, MD, b, a.args[0]) }
+  case O_FSUB: if b.op == O_FNEG { return make2(O_FADD, MD, a, b.args[0]) }
+  }
+  return v
+}
+
+fn simplify(v *Value) *Value {
+  type := v.type
+  a := v.args[0]
+  if v.args.len == 1 {
+    switch v.op {
+    case O_NEG:
+      if is_const(a) { return const_value(type, -a.imm) }
+      if a.op == O_NEG { return a.args[0] }
+      if a.op == O_SUB { return make2(O_SUB, type, a.args[1], a.args[0]) }
+    case O_FNEG:
+      if a.op == O_FCONST { return fconst_value(a.imm ^ (1 << 63)) }
+      if a.op == O_FNEG { return a.args[0] }
+    case O_TRUNC:
+      if is_const(a) { return const_value(MW, a.imm) }
+      if a.op == O_ZEXT32 || a.op == O_SEXT && a.imm == 32 { return a.args[0] }
+      if a.op == O_AND && is_const(a.args[1]) && a.args[1].imm & 0xffffffff == 0xffffffff {
+        return make1(O_TRUNC, MW, a.args[0])
+      }
+      if a.op == O_AND && is_const(a.args[1]) {
+        return make_imm(O_AND, MW, make1(O_TRUNC, MW, a.args[0]), a.args[1].imm)
+      }
+    case O_ZEXT32:
+      if is_const(a) { return const_value(MX, a.imm & 0xffffffff) }
+      if a.op == O_TRUNC { return make_imm(O_AND, MX, a.args[0], 0xffffffff) }
+    case O_SEXT:
+      if is_const(a) {
+        s := 64 - v.imm
+        return const_value(type, a.imm << s >> s)
+      }
+      if max_bits(a, 4) < v.imm {
+        if type == a.type { return a }
+        return make1(O_ZEXT32, MX, a)
+      }
+      if a.op == O_SEXT && a.imm <= v.imm && a.type == type { return a }
+      if a.op == O_LOAD && (v.imm == 8 && a.mem == M_S8 || v.imm == 16 && (a.mem == M_S16 || a.mem == M_S8)) {
+        return a
+      }
+    case O_ITOF: if is_const(a) { return fconst_value(int_to_float_bits(a.imm)) }
+    case O_FBITS: if a.op == O_BITSF { return a.args[0] }
+    case O_BITSF: if a.op == O_FBITS { return a.args[0] }
+    }
+    return v
+  }
+
+  b := v.args[1]
+  if v.op == O_ICMP { return simplify_compare(v, a, b) }
+  if v.op == O_SELECT {
+    c := v.args[2]
+    if is_const(a) {
+      if a.imm != 0 { return b }
+      return c
+    }
+    if b == c { return b }
+    if is_const(b) && is_const(c) {
+      if b.imm == c.imm { return b }
+      if type == MW && b.imm == 1 && c.imm == 0 { return a }
+      if type == MW && b.imm == 0 && c.imm == 1 { return make_imm(O_XOR, MW, a, 1) }
+    }
+    return v
+  }
+  if v.op >= O_FCMP { return simplify_float(v, a, b) }
+
+  if is_const(a) && is_const(b) && v.op != O_MULHS { return const_value(type, fold(v.op, type, a.imm, b.imm)) }
+  if commutes(v.op) && (is_const(a) || !is_const(b) && a.id > b.id) {
+    v.args[0] = b
+    v.args[1] = a
+    a = v.args[0]
+    b = v.args[1]
+  }
+  switch v.op {
+  case O_ADD:
+    if is_rotate(a, b, type_bits(type)) { return make2(O_ROR, type, a.args[0], b.args[1]) }
+    if is_rotate(b, a, type_bits(type)) { return make2(O_ROR, type, a.args[0], a.args[1]) }
+    return simplify_add(v, a, b)
+  case O_SUB: return simplify_sub(v, a, b)
+  case O_MUL: return simplify_mul(v, a, b)
+  case O_AND: return simplify_and(v, a, b)
+  case O_OR, O_XOR:
+    if a == b {
+      if v.op == O_OR { return a }
+      return const_value(type, 0)
+    }
+    if is_const_of(b, 0) { return a }
+    if is_rotate(a, b, type_bits(type)) { return make2(O_ROR, type, a.args[0], b.args[1]) }
+    if is_rotate(b, a, type_bits(type)) { return make2(O_ROR, type, a.args[0], a.args[1]) }
+    if v.op == O_XOR {
+      if is_const_of(b, 1) && (a.op == O_ICMP || a.op == O_FCMP) { return invert_compare(a) }
+      if a.op == O_XOR && is_const(b) && is_const(a.args[1]) {
+        return make_imm(O_XOR, type, a.args[0], a.args[1].imm ^ b.imm)
+      }
+    }
+    return v
+  case O_SHL, O_SHR, O_SAR, O_ROR: return simplify_shift(v, a, b)
+  case O_SDIV, O_UDIV, O_SREM, O_UREM:
+    if !is_const(b) || b.imm == 0 { return v }
+    if b.imm == 1 {
+      if v.op == O_SDIV || v.op == O_UDIV { return a }
+      return const_value(type, 0)
+    }
+    if v.op == O_UDIV && is_pow2(b.imm) { return make_imm(O_SHR, type, a, log2(b.imm)) }
+    if v.op == O_UREM && is_pow2(b.imm) { return make_imm(O_AND, type, a, b.imm - 1) }
+    if (v.op == O_SREM || v.op == O_SDIV) && is_pow2(b.imm) && max_bits(a, 4) < type_bits(type) {
+      if v.op == O_SDIV { return make_imm(O_SHR, type, a, log2(b.imm)) }
+      return make_imm(O_AND, type, a, b.imm - 1)
+    }
+    if gvn_late { return expand_division(v) }
+  }
+  return v
+}

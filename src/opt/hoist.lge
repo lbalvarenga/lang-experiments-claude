@@ -1,0 +1,117 @@
+// Moves loop-invariant code out of loops.
+
+fn outside(v *Value, l *Loop) bool {
+  v = resolve(v)
+  return v.op == O_CONST || v.op == O_FCONST || v.op == O_SLOT || !in_loop(v.block, l)
+}
+
+// True when entering the loop guarantees that b runs.
+fn always_runs(b *Block, l *Loop) bool {
+  exits := 0
+  for i := 0; i < l.blocks.n; i++ {
+    x := l.blocks.at[i]
+    leaves := x.kind == B_RET || x.kind == B_TRAP
+    for j := 0; j < x.succs.n; j++ {
+      if !in_loop(x.succs.at[j], l) { leaves = true }
+    }
+    if !leaves { continue }
+    if !dominates(b, x) { return false }
+    exits++
+  }
+  return exits > 0
+}
+
+fn is_slow(op int) bool {
+  switch op {
+  case O_SDIV, O_UDIV, O_SREM, O_UREM, O_FDIV, O_FSQRT: return true
+  }
+  return false
+}
+
+fn hoistable(v *Value, l *Loop, effects *Values) bool {
+  if v.op != O_LOAD && !is_pure(v) { return false }
+  for i := 0; i < v.args.len; i++ {
+    if !outside(v.args[i], l) { return false }
+  }
+  if is_slow(v.op) { return always_runs(v.block, l) }
+  if v.op != O_LOAD { return true }
+  for i := 0; i < effects.n; i++ {
+    if clobbers(effects.at[i], v) { return false }
+  }
+  return v.root != nil && is_const(v.args[0]) || resolve(v.args[0]).op == O_SLOT || always_runs(v.block, l)
+}
+
+// With x + (y + z), where x and y are invariant and z isn't, groups x + y so
+// that it can be hoisted.
+fn regroup(v *Value, l *Loop) {
+  if v.op != O_ADD || v.type == MQ { return }
+  for i := 0; i < 2; i++ {
+    x := v.args[i]
+    inner := v.args[1 - i]
+    if !outside(x, l) || inner.op != O_ADD || inner.uses != 1 || outside(inner, l) { continue }
+    for j := 0; j < 2; j++ {
+      y := inner.args[j]
+      if is_const(y) || !outside(y, l) { continue }
+      sum := insert_before(v, value2(O_ADD, v.type, y, x))
+      sum.uses = 1
+      v.args[0] = sum
+      v.args[1] = inner.args[1 - j]
+      return
+    }
+  }
+}
+
+// Scaling distributes over a sum with one invariant side: (x + i) << k.
+fn distribute(v *Value, l *Loop) {
+  if v.op != O_SHL || v.type == MQ || !is_const(v.args[1]) { return }
+  a := v.args[0]
+  if a.op != O_ADD || a.uses != 1 || is_const(a.args[1]) { return }
+  if outside(a.args[0], l) == outside(a.args[1], l) { return }
+  x := insert_before(v, value2(O_SHL, v.type, a.args[0], v.args[1]))
+  y := insert_before(v, value2(O_SHL, v.type, a.args[1], v.args[1]))
+  x.uses = 1
+  y.uses = 1
+  v.op = O_ADD
+  v.args[0] = x
+  v.args[1] = y
+}
+
+fn hoist_loop(f *Func, l *Loop) {
+  created := false
+  pre := preheader(l, &created)
+  var effects Values
+  for i := 0; i < l.blocks.n; i++ {
+    for v := l.blocks.at[i].first; v != nil; v = v.next {
+      if has_effect(v) { push_value(&effects, v) }
+    }
+  }
+  for i := l.header.order; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if !in_loop(b, l) { continue }
+    for v := b.first; v != nil; {
+      next := v.next
+      distribute(v, l)
+      regroup(v, l)
+      // Regrouping may have put new invariant values just before v.
+      for p := v.prev; p != nil && is_pure(p) && hoistable(p, l, &effects); {
+        before := p.prev
+        unlink(p)
+        append(pre, p)
+        p = before
+      }
+      if hoistable(v, l, &effects) {
+        unlink(v)
+        append(pre, v)
+      }
+      v = next
+    }
+  }
+}
+
+fn hoist_invariants(f *Func) {
+  F = f
+  make_preheaders(f)
+  count_uses(f)
+  mark_escaping_slots(f)
+  for l := f.loops; l != nil; l = l.next { hoist_loop(f, l) }
+}

@@ -1,0 +1,70 @@
+// Block order, and edits to the control-flow graph that keep phis in step.
+
+var order_mark int
+
+fn visit_order(b *Block, post *Blocks) {
+  b.mark = order_mark
+  for i := b.succs.n - 1; i >= 0; i-- {
+    if b.succs.at[i].mark != order_mark { visit_order(b.succs.at[i], post) }
+  }
+  push_block(post, b)
+}
+
+fn remove_pred(b *Block, i int) {
+  for v := b.first; v != nil && v.op == O_PHI; v = v.next {
+    for j := i; j < b.preds.n - 1; j++ { v.args[j] = v.args[j + 1] }
+    v.args = v.args[0:b.preds.n - 1]
+  }
+  for j := i; j < b.preds.n - 1; j++ { b.preds.at[j] = b.preds.at[j + 1] }
+  b.preds.n--
+}
+
+fn remove_succ(b *Block, i int) {
+  for j := i; j < b.succs.n - 1; j++ { b.succs.at[j] = b.succs.at[j + 1] }
+  b.succs.n--
+}
+
+fn pred_index(b *Block, p *Block) int {
+  i := 0
+  for b.preds.at[i] != p { i++ }
+  return i
+}
+
+// Recomputes reverse postorder, drops unreachable blocks, and rebuilds the
+// dominator tree and the loop forest.
+fn compute_order(f *Func) {
+  order_mark++
+  var post Blocks
+  visit_order(f.entry, &post)
+  f.blocks.n = 0
+  for i := post.n - 1; i >= 0; i-- {
+    b := post.at[i]
+    b.order = f.blocks.n
+    push_block(&f.blocks, b)
+    for j := b.preds.n - 1; j >= 0; j-- {
+      if b.preds.at[j].mark != order_mark { remove_pred(b, j) }
+    }
+  }
+  compute_dominators(f)
+  compute_loops(f)
+}
+
+// Puts a new block on the edge from p to p.succs[i].
+fn split_edge(p *Block, i int) *Block {
+  s := p.succs.at[i]
+  m := new_block()
+  m.kind = B_JUMP
+  k := pred_index(s, p)
+  p.succs.at[i] = m
+  push_block(&m.preds, p)
+  push_block(&m.succs, s)
+  s.preds.at[k] = m
+  return m
+}
+
+fn phi_arg_same(b *Block, i int, j int) bool {
+  for v := b.first; v != nil && v.op == O_PHI; v = v.next {
+    if resolve(v.args[i]) != resolve(v.args[j]) { return false }
+  }
+  return true
+}

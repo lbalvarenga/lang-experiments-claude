@@ -1,0 +1,103 @@
+// The language's types.
+
+enum { TY_VOID, TY_BOOL, TY_INT, TY_F64, TY_CINT, TY_CFLOAT, TY_NIL, TY_PTR, TY_SLICE, TY_ARRAY, TY_STRUCT }
+
+struct Type {
+  kind int
+  size int
+  align int
+  signed bool
+  elem *Type
+  len int
+  fields *Field
+  name *Name
+  node *Node
+  busy bool
+  ptr_to *Type
+  slice_of *Type
+}
+
+struct Field {
+  name *Name
+  type *Type
+  off int
+  next *Field
+}
+
+var ty_void *Type
+var ty_bool *Type
+var ty_int *Type
+var ty_uint *Type
+var ty_u8 *Type
+var ty_f64 *Type
+var ty_cint *Type
+var ty_cfloat *Type
+var ty_nil *Type
+var ty_str *Type
+
+fn new_type(kind int, size int) *Type {
+  t := new(&ga, Type)
+  t.kind = kind
+  t.size = size
+  t.align = size
+  return t
+}
+
+// Pointer and slice types are shared, so that type identity is pointer
+// identity for everything except arrays.
+fn pointer_to(t *Type) *Type {
+  if t.ptr_to == nil {
+    t.ptr_to = new_type(TY_PTR, 8)
+    t.ptr_to.elem = t
+  }
+  return t.ptr_to
+}
+
+fn slice_of(t *Type) *Type {
+  if t.slice_of == nil {
+    t.slice_of = new_type(TY_SLICE, 16)
+    t.slice_of.align = 8
+    t.slice_of.elem = t
+  }
+  return t.slice_of
+}
+
+fn same_type(a *Type, b *Type) bool {
+  if a == b { return true }
+  if a.kind != b.kind { return false }
+  switch a.kind {
+  case TY_PTR, TY_SLICE: return same_type(a.elem, b.elem)
+  case TY_ARRAY: return a.len == b.len && same_type(a.elem, b.elem)
+  }
+  return false
+}
+
+fn is_int(t *Type) bool { return t.kind == TY_INT || t.kind == TY_CINT }
+fn is_untyped(t *Type) bool { return t.kind == TY_CINT || t.kind == TY_CFLOAT || t.kind == TY_NIL }
+fn is_aggregate(t *Type) bool { return t.kind == TY_ARRAY || t.kind == TY_STRUCT }
+
+fn type_words(t *Type) int {
+  if t.kind == TY_SLICE { return 2 }
+  return 1
+}
+
+fn put_type(o *Out, t *Type) {
+  switch t.kind {
+  case TY_VOID: put_str(o, "nothing")
+  case TY_CINT: put_str(o, "integer literal")
+  case TY_CFLOAT: put_str(o, "float literal")
+  case TY_NIL: put_str(o, "nil")
+  case TY_PTR:
+    put_byte(o, '*')
+    put_type(o, t.elem)
+  case TY_SLICE:
+    put_str(o, "[]")
+    put_type(o, t.elem)
+  case TY_ARRAY:
+    put_byte(o, '[')
+    put_int(o, t.len)
+    put_byte(o, ']')
+    put_type(o, t.elem)
+  default: put_str(o, t.name.s)
+  }
+}

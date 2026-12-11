@@ -1,0 +1,57 @@
+// A whole function, from prologue to patched branches.
+
+fn emit_func(f *Func, used_saved int) {
+  F = f
+  saved_mask = used_saved
+  if has_calls(f) { saved_mask |= 1 << LR }
+  var list [64]int
+  spill_base = (saved_list(list[0:64]) * 8 + 15) & ~15
+  slot_base = spill_base + frame_slots * 8
+  size := slot_base
+  count := 0
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next {
+      count++
+      if v.op == O_SLOT {
+        size = (size + 7) & ~7
+        v.off = size - slot_base
+        size += v.imm
+      }
+    }
+    count += 2
+  }
+  frame_size = (size + 15) & ~15
+  far_branches = count > 2500
+  regs_written = 0
+  pair_ok = 0
+
+  for ncode & 3 != 0 { put(0xd503201f) }
+  f.code = ncode
+  frame_at = frame_block(f)
+  if frame_at == f.entry { emit_prologue() }
+  nmoves = 0
+  for v := f.entry.first; v != nil; v = v.next {
+    if v.op != O_PARAM || v.uses == 0 { continue }
+    from := param_reg(f, v)
+    if v.type == MD { from += 32 }
+    add_result(v, from)
+  }
+  resolve_moves()
+
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if b.kind == B_JUMP && i > 0 && destination(b) != b { continue }
+    if b.loop != nil && b.loop.header == b && b.loop.inner {
+      for ncode & 3 != 0 { put(0xd503201f) }
+    }
+    b.code = ncode
+    pair_ok = 0
+    if b == frame_at && b != f.entry { emit_prologue() }
+    for v := b.first; v != nil; v = v.next { emit_value(v) }
+    pair_ok = 0
+    emit_terminator(b, next_block(f, i), 0)
+  }
+  patch_blocks()
+  f.code_end = ncode
+  f.clobbers = regs_written & CALLER_SAVED | 0x70000
+}

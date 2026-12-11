@@ -1,0 +1,58 @@
+// Use counts, and removal of values nobody uses.
+
+fn mark_live(v *Value, work *Values) {
+  v = resolve(v)
+  if v.mark == order_mark { return }
+  v.mark = order_mark
+  push_value(work, v)
+}
+
+fn remove_dead(f *Func) {
+  order_mark++
+  var work Values
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; v = v.next {
+      if has_effect(v) { mark_live(v, &work) }
+    }
+    for j := 0; j < b.ctl.len; j++ {
+      b.ctl[j] = resolve(b.ctl[j])
+      mark_live(b.ctl[j], &work)
+    }
+  }
+  for work.n > 0 {
+    work.n--
+    v := work.at[work.n]
+    for j := 0; j < v.args.len; j++ {
+      v.args[j] = resolve(v.args[j])
+      mark_live(v.args[j], &work)
+    }
+  }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; {
+      next := v.next
+      if v.mark != order_mark { unlink(v) }
+      v = next
+    }
+  }
+}
+
+fn count_uses(f *Func) {
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next { v.uses = 0 }
+  }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; v = v.next {
+      for j := 0; j < v.args.len; j++ {
+        v.args[j] = resolve(v.args[j])
+        v.args[j].uses++
+      }
+    }
+    for j := 0; j < b.ctl.len; j++ {
+      b.ctl[j] = resolve(b.ctl[j])
+      b.ctl[j].uses++
+    }
+  }
+}

@@ -1,0 +1,122 @@
+// The loop forest, and preheaders.
+
+fn compute_loops(f *Func) {
+  f.loops = nil
+  for i := 0; i < f.blocks.n; i++ {
+    f.blocks.at[i].loop = nil
+    f.blocks.at[i].depth = 0
+  }
+  // Outer headers come first in reverse postorder, so inner loops overwrite.
+  for i := 0; i < f.blocks.n; i++ {
+    h := f.blocks.at[i]
+    l := nil as *Loop
+    for j := 0; j < h.preds.n; j++ {
+      p := h.preds.at[j]
+      if !dominates(h, p) { continue }
+      if l == nil {
+        l = new(&ga, Loop)
+        l.header = h
+        l.parent = h.loop
+        l.inner = true
+        l.depth = 1
+        for o := l.parent; o != nil; o = o.parent { o.inner = false }
+        if l.parent != nil { l.depth = l.parent.depth + 1 }
+        l.next = f.loops
+        f.loops = l
+        order_mark++
+        h.mark = order_mark
+        push_block(&l.blocks, h)
+      }
+      if p.mark != order_mark {
+        p.mark = order_mark
+        push_block(&l.blocks, p)
+      }
+    }
+    if l == nil { continue }
+    for k := 1; k < l.blocks.n; k++ {
+      b := l.blocks.at[k]
+      for j := 0; j < b.preds.n; j++ {
+        p := b.preds.at[j]
+        if p.mark != order_mark {
+          p.mark = order_mark
+          push_block(&l.blocks, p)
+        }
+      }
+    }
+    for k := 0; k < l.blocks.n; k++ {
+      l.blocks.at[k].loop = l
+      l.blocks.at[k].depth = l.depth
+    }
+  }
+}
+
+fn in_loop(b *Block, l *Loop) bool {
+  for x := b.loop; x != nil; x = x.parent {
+    if x == l { return true }
+  }
+  return false
+}
+
+// The block that runs once before the loop. Creating one invalidates the
+// order, which the caller has to recompute.
+fn preheader(l *Loop, created *bool) *Block {
+  h := l.header
+  outside := nil as *Block
+  count := 0
+  for i := 0; i < h.preds.n; i++ {
+    if !in_loop(h.preds.at[i], l) {
+      outside = h.preds.at[i]
+      count++
+    }
+  }
+  if count == 1 && outside.succs.n == 1 { return outside }
+  *created = true
+  pre := new_block()
+  pre.kind = B_JUMP
+  pre.idom = h.idom
+  pre.loop = l.parent
+  pre.depth = l.depth - 1
+  // Gather the outside edges, merging their phi arguments in the preheader.
+  for v := h.first; v != nil && v.op == O_PHI; v = v.next {
+    merged := new_value(O_PHI, v.type, count)
+    k := 0
+    for i := 0; i < h.preds.n; i++ {
+      if !in_loop(h.preds.at[i], l) {
+        merged.args[k] = v.args[i]
+        k++
+      }
+    }
+    append(pre, merged)
+    v.link = merged
+  }
+  for i := h.preds.n - 1; i >= 0; i-- {
+    p := h.preds.at[i]
+    if in_loop(p, l) { continue }
+    for j := 0; j < p.succs.n; j++ {
+      if p.succs.at[j] == h { p.succs.at[j] = pre }
+    }
+    remove_pred(h, i)
+    // remove_pred walks backwards, so keep the same order as the arguments.
+    push_block(&pre.preds, p)
+  }
+  for i := 0; i < pre.preds.n / 2; i++ {
+    t := pre.preds.at[i]
+    pre.preds.at[i] = pre.preds.at[pre.preds.n - 1 - i]
+    pre.preds.at[pre.preds.n - 1 - i] = t
+  }
+  push_block(&pre.succs, h)
+  push_block(&h.preds, pre)
+  for v := h.first; v != nil && v.op == O_PHI; v = v.next {
+    args := make(&ga, *Value, h.preds.n)
+    for i := 0; i < v.args.len; i++ { args[i] = v.args[i] }
+    args[v.args.len] = v.link
+    v.args = args
+  }
+  return pre
+}
+
+fn make_preheaders(f *Func) {
+  created := false
+  for l := f.loops; l != nil; l = l.next { preheader(l, &created) }
+  if created { compute_order(f) }
+}

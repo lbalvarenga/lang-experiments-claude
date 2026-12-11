@@ -1,0 +1,81 @@
+// Which values are live where.
+
+struct LiveSet {
+  live_in []u64
+  live_out []u64
+}
+
+fn set_bit(s []u64, i int) { s[i >> 6] |= 1 as u64 << (i & 63) }
+fn clear_bit(s []u64, i int) { s[i >> 6] &= ~(1 as u64 << (i & 63)) }
+
+fn compute_liveness(f *Func, n int) []LiveSet {
+  words := (n + 63) / 64
+  sets := make(&pass_arena, LiveSet, f.blocks.n)
+  for i := 0; i < f.blocks.n; i++ {
+    sets[i].live_in = make(&pass_arena, u64, words)
+    sets[i].live_out = make(&pass_arena, u64, words)
+  }
+  live := make(&pass_arena, u64, words)
+  changed := true
+  for changed {
+    changed = false
+    for i := f.blocks.n - 1; i >= 0; i-- {
+      b := f.blocks.at[i]
+      for w := 0; w < words; w++ { live[w] = 0 }
+      for j := 0; j < b.succs.n; j++ {
+        s := b.succs.at[j]
+        from := sets[s.order].live_in
+        for w := 0; w < words; w++ { live[w] |= from[w] }
+        k := pred_index(s, b)
+        for v := s.first; v != nil && v.op == O_PHI; v = v.next {
+          if v.args[k].block != nil { set_bit(live, v.args[k].id) }
+        }
+      }
+      out := sets[i].live_out
+      for w := 0; w < words; w++ { out[w] = live[w] }
+      for j := 0; j < b.ctl.len; j++ {
+        if b.ctl[j].block != nil { set_bit(live, b.ctl[j].id) }
+      }
+      for v := b.last; v != nil; v = v.prev {
+        clear_bit(live, v.id)
+        if v.op == O_PHI || v.op == O_RES2 { continue }
+        for j := 0; j < v.args.len; j++ {
+          if in_register(v, j) { set_bit(live, v.args[j].id) }
+        }
+      }
+      into := sets[i].live_in
+      for w := 0; w < words; w++ {
+        if into[w] != live[w] {
+          into[w] = live[w]
+          changed = true
+        }
+      }
+    }
+  }
+  return sets
+}
+
+fn build_ranges(f *Func, sets []LiveSet, values []*Value) {
+  for i := f.blocks.n - 1; i >= 0; i-- {
+    b := f.blocks.at[i]
+    out := sets[i].live_out
+    for w := 0; w < out.len; w++ {
+      for bits := out[w]; bits != 0; bits &= bits - 1 {
+        add_range(values[w * 64 + ctz(bits)], b.start, b.end)
+      }
+    }
+    for j := 0; j < b.ctl.len; j++ {
+      if b.ctl[j].block != nil { add_range(b.ctl[j], b.start, b.end - 1) }
+    }
+    for v := b.last; v != nil; v = v.prev {
+      if v.op == O_PHI || v.op == O_PARAM {
+        define_at(v, b.start)
+        continue
+      }
+      if v.type != MV { define_at(v, v.pos + 1) }
+      for j := 0; j < v.args.len; j++ {
+        if in_register(v, j) && v.op != O_RES2 { add_range(v.args[j], b.start, v.pos + 1) }
+      }
+    }
+  }
+}

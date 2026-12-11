@@ -1,0 +1,115 @@
+// The instruction buffer, and encodings that several instructions share.
+
+const ZR = 31
+const SP = 31
+const LR = 30
+
+var code []u32
+var ncode int
+
+fn put(w int) {
+  if ncode == code.len {
+    bigger := make(&ga, u32, code.len * 2 + (1 << 14))
+    mem_copy(bigger.ptr as *u8, code.ptr as *u8, ncode * 4)
+    code = bigger
+  }
+  code[ncode] = w as u32
+  ncode++
+}
+
+fn sf(wide bool) int {
+  if wide { return 1 << 31 }
+  return 0
+}
+
+fn op3(op int, rd int, rn int, rm int) { put(op | rm << 16 | rn << 5 | rd) }
+
+// ubfm and sbfm cover the immediate shifts, extensions and bit-field reads.
+fn put_bitfield(signed bool, wide bool, rd int, rn int, immr int, imms int) {
+  op := 0x53000000
+  if signed { op = 0x13000000 }
+  if wide { op |= 1 << 31 | 1 << 22 }
+  put(op | immr << 16 | imms << 10 | rn << 5 | rd)
+}
+
+var regs_written int
+
+fn wrote(reg int) { regs_written |= 1 << reg }
+
+fn put_const(rd int, x int, wide bool) {
+  wrote(rd)
+  if !wide { x = x & 0xffffffff }
+  if x == 0 {
+    put(0x52800000 | rd)
+    return
+  }
+  chunks := 4
+  if !wide { chunks = 2 }
+  zeros := 0
+  ones := 0
+  for i := 0; i < chunks; i++ {
+    h := x >> (i * 16) & 0xffff
+    if h == 0 { zeros++ }
+    if h == 0xffff { ones++ }
+  }
+  if larger(zeros, ones) < chunks - 1 {
+    bits := 32
+    if wide { bits = 64 }
+    m := encode_mask(x, bits)
+    if m >= 0 {
+      put(0x32000000 | sf(wide) | m << 10 | ZR << 5 | rd)
+      return
+    }
+  }
+  skip := 0
+  first := 0x52800000
+  if ones > zeros {
+    skip = 0xffff
+    first = 0x12800000
+  }
+  done := false
+  for i := 0; i < chunks; i++ {
+    h := x >> (i * 16) & 0xffff
+    if h == skip && !(i == chunks - 1 && !done) { continue }
+    if done {
+      put(0x72800000 | sf(wide) | i << 21 | h << 5 | rd)
+    } else {
+      put(first | sf(wide) | i << 21 | (h ^ skip) << 5 | rd)
+    }
+    done = true
+  }
+}
+
+fn put_add_imm(rd int, rn int, x int) {
+  op := 0x91000000
+  if x < 0 {
+    op = 0xd1000000
+    x = -x
+  }
+  if x >> 24 != 0 { die("stack frame is too large") }
+  if x >> 12 != 0 {
+    put(op | 1 << 22 | x >> 12 << 10 | rn << 5 | rd)
+    rn = rd
+    x = x & 4095
+    if x == 0 { return }
+  }
+  put(op | x << 10 | rn << 5 | rd)
+}
+
+fn put_fconst(rd int, x int) {
+  wrote(rd + 32)
+  if x == 0 {
+    put(0x2f00e400 | rd)
+    return
+  }
+  e := (x >> 52) & 2047
+  // fmov covers +-(16..31)/16 * 2^(-3..4).
+  if x & ((1 << 48) - 1) == 0 && e >= 1020 && e <= 1027 {
+    // e - 1023 + 3 gives the three exponent bits with the top one inverted.
+    k := e - 1020
+    put(0x1e601000 | ((x >> 63 & 1) << 7 | (k ^ 4) << 4 | (x >> 48) & 15) << 13 | rd)
+    return
+  }
+  put_const(16, x, true)
+  op3(0x9e670000, rd, 16, 0)
+}

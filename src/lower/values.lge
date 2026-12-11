@@ -1,0 +1,133 @@
+// Emitting IR at the current block, B.
+
+var B *Block
+var access_root *Sym
+
+fn emit(v *Value) *Value { return append(B, v) }
+
+fn binary(op int, type int, a *Value, b *Value) *Value {
+  if is_const(a) && is_const(b) { return const_value(type, fold(op, type, a.imm, b.imm)) }
+  if is_const_of(b, 0) && (op == O_ADD || op == O_OR || op == O_SHL) { return a }
+  return emit(value2(op, type, a, b))
+}
+
+fn compare(cond int, a *Value, b *Value) *Value {
+  if is_const(a) && is_const(b) {
+    r := 0
+    if eval_cond(cond, a.imm, b.imm) { r = 1 }
+    return const_value(MW, r)
+  }
+  op := O_ICMP
+  if a.type == MD { op = O_FCMP }
+  v := value2(op, MW, a, b)
+  v.cond = cond
+  v.wide = a.type == MX
+  return emit(v)
+}
+
+fn load_value(t *Type, base *Value, off int) *Value {
+  v := value1(O_LOAD, machine_type(t), base)
+  v.imm = off
+  v.mem = mem_kind(t)
+  v.alias = alias_class(t)
+  v.root = access_root
+  return emit(v)
+}
+
+fn store_scalar(t *Type, base *Value, off int, x *Value) {
+  v := value2(O_STORE, MV, x, base)
+  v.imm = off
+  v.mem = mem_kind(t)
+  v.alias = alias_class(t)
+  v.root = access_root
+  emit(v)
+}
+
+fn store_value(t *Type, base *Value, off int, x *Value, x2 *Value) {
+  if t.kind == TY_SLICE {
+    store_scalar(pointer_to(t.elem), base, off, x)
+    store_scalar(ty_int, base, off + 8, x2)
+    return
+  }
+  store_scalar(t, base, off, x)
+}
+
+fn count_leaves(t *Type) int {
+  switch t.kind {
+  case TY_SLICE: return 2
+  case TY_ARRAY: return t.len * count_leaves(t.elem)
+  case TY_STRUCT:
+    n := 0
+    for f := t.fields; f != nil; f = f.next { n += count_leaves(f.type) }
+    return n
+  }
+  return 1
+}
+
+fn zero_leaves(t *Type, base *Value, off int) {
+  switch t.kind {
+  case TY_ARRAY: for i := 0; i < t.len; i++ { zero_leaves(t.elem, base, off + i * t.elem.size) }
+  case TY_STRUCT: for f := t.fields; f != nil; f = f.next { zero_leaves(f.type, base, off + f.off) }
+  case TY_SLICE: store_value(t, base, off, const_value(MX, 0), const_value(MX, 0))
+  case TY_F64: store_value(t, base, off, fconst_value(0), nil)
+  default: store_value(t, base, off, const_value(machine_type(t), 0), nil)
+  }
+}
+
+fn copy_leaves(t *Type, dst *Value, doff int, src *Value, soff int) {
+  switch t.kind {
+  case TY_ARRAY:
+    for i := 0; i < t.len; i++ {
+      copy_leaves(t.elem, dst, doff + i * t.elem.size, src, soff + i * t.elem.size)
+    }
+  case TY_STRUCT:
+    for f := t.fields; f != nil; f = f.next {
+      copy_leaves(f.type, dst, doff + f.off, src, soff + f.off)
+    }
+  case TY_SLICE:
+    store_scalar(pointer_to(t.elem), dst, doff, load_value(pointer_to(t.elem), src, soff))
+    store_scalar(ty_int, dst, doff + 8, load_value(ty_int, src, soff + 8))
+  default: store_scalar(t, dst, doff, load_value(t, src, soff))
+  }
+}
+
+fn runtime(name str) *Func {
+  s := intern(name).sym
+  if s == nil || s.kind != S_FUNC {
+    die("the standard library (lib/std.lge) is missing from the command line")
+  }
+  return s.func
+}
+
+fn call_runtime(name str, type int, args []*Value) *Value {
+  v := new_value(O_CALL, type, args.len)
+  for i := 0; i < args.len; i++ { v.args[i] = args[i] }
+  v.func = runtime(name)
+  v.func.callers++
+  return emit(v)
+}
+
+const MAX_LEAVES = 16
+
+fn zero_memory(t *Type, base *Value, off int) {
+  if count_leaves(t) <= MAX_LEAVES {
+    zero_leaves(t, base, off)
+    return
+  }
+  var args [2]*Value
+  args[0] = binary(O_ADD, MX, base, const_value(MX, off))
+  args[1] = const_value(MX, t.size)
+  call_runtime("mem_zero", MV, args[0:2])
+}
+
+fn copy_memory(t *Type, dst *Value, doff int, src *Value, soff int) {
+  if count_leaves(t) <= MAX_LEAVES {
+    copy_leaves(t, dst, doff, src, soff)
+    return
+  }
+  var args [3]*Value
+  args[0] = binary(O_ADD, MX, dst, const_value(MX, doff))
+  args[1] = binary(O_ADD, MX, src, const_value(MX, soff))
+  args[2] = const_value(MX, t.size)
+  call_runtime("mem_copy", MV, args[0:3])
+}

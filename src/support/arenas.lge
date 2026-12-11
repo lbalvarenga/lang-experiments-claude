@@ -1,0 +1,5 @@
+// Nothing the compiler allocates is freed one by one. Memory lives until exit, or
+// until the function being generated is finished.
+
+var ga Arena
+var pass_arena Arena

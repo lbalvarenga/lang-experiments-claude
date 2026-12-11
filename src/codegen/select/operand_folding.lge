@@ -1,0 +1,136 @@
+// Folding operands into instructions, with use counts kept right.
+
+// Replaces operand i, keeping use counts right.
+fn set_arg(v *Value, i int, x *Value) {
+  x = resolve(x)
+  x.uses++
+  v.args[i].uses--
+  v.args[i] = x
+}
+
+fn drop_arg(v *Value, i int) {
+  v.args[i].uses--
+  for j := i; j < v.args.len - 1; j++ { v.args[j] = v.args[j + 1] }
+  v.args = v.args[0:v.args.len - 1]
+}
+
+fn set_args(v *Value, n int, a *Value, b *Value, c *Value, d *Value) {
+  var list [4]*Value
+  list[0] = a
+  list[1] = b
+  list[2] = c
+  list[3] = d
+  args := make(&ga, *Value, n)
+  for i := 0; i < n; i++ {
+    args[i] = resolve(list[i])
+    args[i].uses++
+  }
+  for i := 0; i < v.args.len; i++ { v.args[i].uses-- }
+  v.args = args
+}
+
+// Whether v can absorb the instruction computing a without redoing work that
+// was hoisted out of a loop.
+fn absorbs(v *Value, a *Value) bool { return a.uses == 1 && a.block != nil && a.block.depth == v.block.depth }
+
+// A 32-bit instruction reads only the low half, so a truncation is free.
+fn skip_trunc(v *Value) {
+  for i := 0; i < v.args.len; i++ {
+    for v.args[i].op == O_TRUNC { set_arg(v, i, v.args[i].args[0]) }
+  }
+}
+
+fn shift_kind(op int) int {
+  switch op {
+  case O_SHL: return SH_LSL
+  case O_SHR: return SH_LSR
+  case O_SAR: return SH_ASR
+  case O_ROR: return SH_ROR
+  }
+  return -1
+}
+
+fn swap_args(v *Value) {
+  t := v.args[0]
+  v.args[0] = v.args[1]
+  v.args[1] = t
+}
+
+// Folds a constant shift of the last operand into v.
+fn fold_shift(v *Value, rotates bool) bool {
+  i := v.args.len - 1
+  a := v.args[i]
+  k := shift_kind(a.op)
+  if k < 0 || k == SH_ROR && !rotates || a.args.len != 2 || !is_const(a.args[1]) || a.type != v.type { return false }
+  if !absorbs(v, a) && !(k == SH_LSL && a.args[1].imm <= 4 && a.block.depth == v.block.depth) { return false }
+  v.sh = k
+  v.amt = a.args[1].imm
+  set_arg(v, i, a.args[0])
+  return true
+}
+
+fn fold_shift_either(v *Value, rotates bool) {
+  if fold_shift(v, rotates) { return }
+  swap_args(v)
+  if !fold_shift(v, rotates) { swap_args(v) }
+}
+
+fn fold_extend(v *Value) bool {
+  i := v.args.len - 1
+  a := v.args[i]
+  if v.type != MX || !absorbs(v, a) { return false }
+  if a.op == O_SEXT && a.imm == 32 && a.args[0].type == MW {
+    v.sh = SH_SXTW
+    v.amt = 0
+    set_arg(v, i, a.args[0])
+    return true
+  }
+  return false
+}
+
+// x * y + z and its relatives.
+fn fold_multiply(v *Value, i int, mul int, into int) bool {
+  m := v.args[i]
+  if m.op != mul || m.args.len != 2 || !absorbs(v, m) || mul == O_FMUL && opt_no_fuse { return false }
+  v.op = into
+  set_args(v, 3, m.args[0], m.args[1], v.args[1 - i], nil)
+  if v.type == MW { skip_trunc(v) }
+  return true
+}
+
+fn is_not(v *Value) bool { return v.op == O_XOR && v.args.len == 2 && is_const_of(v.args[1], -1) }
+
+fn immediate(v *Value, x int) {
+  v.imm = x
+  drop_arg(v, v.args.len - 1)
+}
+
+// Lets v's users read a directly. An MW register already is its own
+// zero extension.
+fn forward(v *Value, a *Value) {
+  a.uses += v.uses - 1
+  v.uses = 0
+  replace(v, a)
+}
+
+fn set_ctl(b *Block, n int, x *Value, y *Value) {
+  old := b.ctl
+  b.ctl = make(&ga, *Value, n)
+  b.ctl[0] = resolve(x)
+  b.ctl[0].uses++
+  if n == 2 {
+    b.ctl[1] = resolve(y)
+    b.ctl[1].uses++
+  }
+  for i := 0; i < old.len; i++ { old[i].uses-- }
+}
+
+fn set_ctl_arg(b *Block, i int, x *Value) {
+  x.uses++
+  b.ctl[i].uses--
+  b.ctl[i] = x
+}
+
+fn release(v *Value) {
+  for i := 0; i < v.args.len; i++ { v.args[i].uses-- }
+}

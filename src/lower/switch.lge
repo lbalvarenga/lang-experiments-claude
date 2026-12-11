@@ -1,0 +1,88 @@
+// switch, as a jump table, a binary search or a chain of comparisons.
+
+struct Label {
+  value int
+  block *Block
+}
+
+fn lower_switch(n *Node) {
+  rvalue(n.a)
+  default_type(n.a)
+  if !is_int(n.a.type) { fatal(n.tok, "can only switch on integers", "") }
+  count := 0
+  for c := n.list; c != nil; c = c.next {
+    for l := c.list; l != nil; l = l.next { count++ }
+  }
+  labels := make(&ga, Label, count)
+  end := new_block()
+  otherwise := end
+  head := B
+  k := 0
+  for c := n.list; c != nil; c = c.next {
+    b := new_block()
+    if c.list == nil { otherwise = b }
+    for l := c.list; l != nil; l = l.next {
+      B = head
+      rvalue(l)
+      coerce(l, n.a.type)
+      if !is_const(l.v) { fatal(l.tok, "case is not a constant", "") }
+      // Insertion sort keeps the labels ordered for the table and the search.
+      i := k
+      for ; i > 0 && labels[i - 1].value >= l.v.imm; i-- {
+        if labels[i - 1].value == l.v.imm { fatal(l.tok, "duplicate case", "") }
+        labels[i] = labels[i - 1]
+      }
+      labels[i].value = l.v.imm
+      labels[i].block = b
+      k++
+    }
+    B = b
+    lower_block(c.a)
+    jump(end)
+  }
+  B = head
+  select_label(n.a.v, labels, otherwise)
+  B = end
+}
+
+fn select_label(v *Value, labels []Label, otherwise *Block) {
+  n := labels.len
+  if n == 0 {
+    jump(otherwise)
+    return
+  }
+  low := labels[0].value
+  range := labels[n - 1].value - low + 1
+  if n >= 5 && range > 0 && range <= n * 3 + 8 {
+    B.kind = B_SWITCH
+    B.ctl = make(&ga, *Value, 1)
+    B.ctl[0] = v
+    B.imm = low
+    B.table = make(&ga, int, range)
+    add_edge(B, otherwise)
+    for i := 0; i < n; i++ {
+      k := 0
+      for k < B.succs.n && B.succs.at[k] != labels[i].block { k++ }
+      if k == B.succs.n { add_edge(B, labels[i].block) }
+      B.table[labels[i].value - low] = k
+    }
+    return
+  }
+  if n <= 4 {
+    for i := 0; i < n; i++ {
+      next := otherwise
+      if i < n - 1 { next = new_block() }
+      branch(compare(C_EQ, v, const_value(v.type, labels[i].value)), labels[i].block, next)
+      B = next
+    }
+    return
+  }
+  half := n / 2
+  left := new_block()
+  right := new_block()
+  branch(compare(C_LT, v, const_value(v.type, labels[half].value)), left, right)
+  B = left
+  select_label(v, labels[0:half], otherwise)
+  B = right
+  select_label(v, labels[half:n], otherwise)
+}

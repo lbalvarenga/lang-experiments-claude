@@ -1,0 +1,249 @@
+// Expressions. place() yields an address where there is one, rvalue() a value.
+
+// Lowers n either to an address (returning true) or to a value.
+fn place(n *Node) bool {
+  switch n.kind {
+  case N_NAME:
+    s := n.name.sym
+    if s == nil { fatal(n.tok, "unknown name", n.name.s) }
+    if s.kind == S_LOCAL || s.kind == S_GLOBAL {
+      if s.v == nil { fatal(n.tok, "not a constant", n.name.s) }
+      n.type = s.type
+      n.v = s.v
+      n.off = 0
+      n.root = nil
+      if s.kind == S_GLOBAL { n.root = s }
+      return true
+    }
+  case N_DEREF:
+    rvalue(n.a)
+    if n.a.type.kind != TY_PTR { fatal(n.tok, "cannot dereference this", "") }
+    n.type = n.a.type.elem
+    layout(n.type)
+    n.v = n.a.v
+    n.off = 0
+    n.root = nil
+    return true
+  case N_INDEX:
+    place_index(n)
+    return true
+  case N_FIELD: return place_field(n)
+  }
+  rvalue_only(n)
+  return false
+}
+
+fn load_place(n *Node) {
+  t := n.type
+  if is_aggregate(t) { return }
+  base := n.v
+  access_root = n.root
+  if t.kind == TY_SLICE {
+    n.v = load_value(pointer_to(t.elem), base, n.off)
+    n.v2 = load_value(ty_int, base, n.off + 8)
+  } else {
+    n.v = load_value(t, base, n.off)
+  }
+  access_root = nil
+}
+
+fn escape(n *Node) {
+  if n.root != nil { n.root.escapes = true }
+}
+
+fn rvalue(n *Node) {
+  if place(n) {
+    if B == nil { fatal(n.tok, "not a constant", "") }
+    if is_aggregate(n.type) { fatal(n.tok, "aggregates can only be assigned", "") }
+    load_place(n)
+  }
+}
+
+fn check(ok *Value) {
+  if F.trap == nil {
+    F.trap = new_block()
+    F.trap.kind = B_TRAP
+  }
+  next := new_block()
+  branch(ok, next, F.trap)
+  B = next
+}
+
+// Evaluates the thing being indexed. Leaves the elements' address in n.a and
+// their count in n.a.v2, which stays nil for a bare pointer.
+fn index_base(n *Node) *Type {
+  a := n.a
+  is_place := place(a)
+  if a.type.kind == TY_ARRAY {
+    a.v2 = const_value(MX, a.type.len)
+    return a.type.elem
+  }
+  if is_place { load_place(a) }
+  a.off = 0
+  a.root = nil
+  t := a.type
+  if t.kind == TY_PTR {
+    a.v2 = nil
+    layout(t.elem)
+    if t.elem.kind != TY_ARRAY { return t.elem }
+    a.v2 = const_value(MX, t.elem.len)
+    return t.elem.elem
+  }
+  if t.kind != TY_SLICE { fatal(n.tok, "cannot index this", "") }
+  return t.elem
+}
+
+fn index_value(n *Node) *Value {
+  rvalue(n)
+  if !is_int(n.type) { fatal(n.tok, "index is not an integer", "") }
+  return widen(n.v, n.type.signed)
+}
+
+fn scale(index *Value, size int) *Value {
+  if is_pow2(size) { return binary(O_SHL, MX, index, const_value(MX, log2(size))) }
+  return binary(O_MUL, MX, index, const_value(MX, size))
+}
+
+fn place_index(n *Node) {
+  elem := index_base(n)
+  layout(elem)
+  i := index_value(n.b)
+  if opt_check && n.a.v2 != nil { check(compare(C_LO, i, n.a.v2)) }
+  n.type = elem
+  n.root = n.a.root
+  if is_const(i) {
+    n.v = n.a.v
+    n.off = n.a.off + i.imm * elem.size
+    return
+  }
+  n.v = binary(O_ADD, MX, n.a.v, scale(i, elem.size))
+  n.off = n.a.off
+}
+
+fn place_field(n *Node) bool {
+  a := n.a
+  is_place := place(a)
+  t := a.type
+  n.root = a.root
+  if t.kind == TY_SLICE {
+    is_len := str_eq(n.name.s, "len")
+    if !is_len && !str_eq(n.name.s, "ptr") { fatal(n.tok, "slices have .ptr and .len, not", n.name.s) }
+    n.type = pointer_to(t.elem)
+    n.v = a.v
+    n.off = a.off
+    if is_len {
+      n.type = ty_int
+      n.off += 8
+      if !is_place { n.v = a.v2 }
+    }
+    return is_place
+  }
+  n.v = a.v
+  n.off = a.off
+  if t.kind == TY_PTR {
+    if is_place { load_place(a) }
+    n.v = a.v
+    n.off = 0
+    n.root = nil
+    t = t.elem
+    layout(t)
+  }
+  if t.kind == TY_STRUCT {
+    for f := t.fields; f != nil; f = f.next {
+      if f.name == n.name {
+        n.type = f.type
+        n.off += f.off
+        return true
+      }
+    }
+  }
+  fatal(n.tok, "no such field", n.name.s)
+  return false
+}
+
+fn rvalue_only(n *Node) {
+  switch n.kind {
+  case N_INT:
+    n.type = ty_cint
+    n.v = const_value(MX, n.ival)
+  case N_FLOAT:
+    n.type = ty_cfloat
+    n.v = fconst_value(n.ival)
+  case N_BOOL:
+    n.type = ty_bool
+    n.v = const_value(MW, n.ival)
+  case N_NIL:
+    n.type = ty_nil
+    n.v = const_value(MX, 0)
+  case N_STR:
+    n.type = ty_str
+    n.v = const_value(MX, add_data(n.tok.text))
+    n.v2 = const_value(MX, n.tok.text.len)
+  case N_SIZEOF:
+    t := eval_type(n.a)
+    layout(t)
+    n.type = ty_cint
+    n.v = const_value(MX, t.size)
+  case N_NAME:
+    s := n.name.sym
+    if s.kind != S_CONST { fatal(n.tok, "not a value", n.name.s) }
+    resolve_const(s)
+    n.type = s.type
+    n.v = const_value(s.v.type, s.v.imm)
+    if s.v.op == O_FCONST { n.v = fconst_value(s.v.imm) }
+  case N_ADDR:
+    if !place(n.a) { fatal(n.tok, "cannot take this address", "") }
+    n.type = pointer_to(n.a.type)
+    if B == nil { fatal(n.tok, "not a constant", "") }
+    escape(n.a)
+    n.v = binary(O_ADD, MX, n.a.v, const_value(MX, n.a.off))
+  case N_CAST:
+    rvalue(n.a)
+    n.type = eval_type(n.b)
+    if B == nil && !is_const(n.a.v) && n.type.kind != TY_F64 { fatal(n.tok, "not a constant", "") }
+    n.v = cast(n.a.v, n.a.type, n.type, n.tok)
+  case N_UNARY: lower_unary(n)
+  case N_BIN: lower_binary(n)
+  case N_LOGIC: lower_logic(n)
+  case N_SLICE: lower_slice(n)
+  case N_NEW, N_MAKE: lower_new(n)
+  case N_CALL: lower_call(n)
+  default: fatal(n.tok, "not an expression", "")
+  }
+}
+
+fn lower_logic(n *Node) {
+  if B == nil { fatal(n.tok, "not a constant expression", "") }
+  n.type = ty_bool
+  yes := new_block()
+  no := new_block()
+  end := new_block()
+  condition(n, yes, no)
+  yes.kind = B_JUMP
+  no.kind = B_JUMP
+  add_edge(yes, end)
+  add_edge(no, end)
+  B = end
+  n.v = value2(O_PHI, MW, const_value(MW, 1), const_value(MW, 0))
+  emit(n.v)
+}
+
+fn lower_slice(n *Node) {
+  elem := index_base(n)
+  layout(elem)
+  escape(n.a)
+  n.type = slice_of(elem)
+  low := const_value(MX, 0)
+  if n.b != nil { low = index_value(n.b) }
+  high := n.a.v2
+  if n.c != nil { high = index_value(n.c) }
+  if high == nil { fatal(n.tok, "slicing a pointer needs an upper bound", "") }
+  if opt_check {
+    if n.a.v2 != nil { check(compare(C_LS, high, n.a.v2)) }
+    check(compare(C_LS, low, high))
+  }
+  base := binary(O_ADD, MX, n.a.v, const_value(MX, n.a.off))
+  n.v = binary(O_ADD, MX, base, scale(low, elem.size))
+  n.v2 = high
+  if !is_const_of(low, 0) { n.v2 = binary(O_SUB, MX, high, low) }
+}

@@ -1,0 +1,56 @@
+// Puts constants that need a register outside the loops that use them.
+
+// Whether operand i of v has to be in a register. Zero can come from xzr, and
+// moves into phis, calls and returns take constants directly.
+fn needs_register(v *Value, i int) bool {
+  a := v.args[i]
+  if a.op == O_FCONST { return v.op != O_PHI && v.op != O_CALL }
+  if a.op != O_CONST || v.op == O_PHI || v.op == O_CALL || v.op == O_SYSCALL { return false }
+  if a.imm != 0 { return true }
+  return (v.op == O_LOAD || v.op == O_STORE) && i == address_arg(v)
+}
+
+// The end of the block that's outside every loop around b.
+fn constant_home(b *Block) *Block {
+  if b.loop == nil { return b }
+  l := b.loop
+  for l.parent != nil { l = l.parent }
+  created := false
+  return preheader(l, &created)
+}
+
+// A negative constant has different upper halves as MW and as MX.
+fn same_const(a *Value, b *Value) bool {
+  return a.op == b.op && a.imm == b.imm && (a.type == b.type || a.op == O_CONST && a.imm >= 0)
+}
+
+fn place_constant(c *Value, user *Value, b *Block) *Value {
+  home := constant_home(b)
+  for v := home.consts; v != nil; v = v.link {
+    if same_const(v, c) { return v }
+  }
+  p := const_value(c.type, c.imm)
+  if c.op == O_FCONST { p = fconst_value(c.imm) }
+  if home == b && user != nil { insert_before(user, p) } else { append(home, p) }
+  p.link = home.consts
+  home.consts = p
+  return p
+}
+
+fn place_constants(f *Func) {
+  for i := 0; i < f.blocks.n; i++ { f.blocks.at[i].consts = nil }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; v = v.next {
+      if v.op == O_CONST || v.op == O_FCONST { continue }
+      for j := 0; j < v.args.len; j++ {
+        if needs_register(v, j) { v.args[j] = place_constant(v.args[j], v, b) }
+      }
+    }
+    if b.kind == B_RET || b.kind == B_JUMP { continue }
+    for j := 0; j < b.ctl.len; j++ {
+      c := b.ctl[j]
+      if c.op == O_FCONST || c.op == O_CONST && c.imm != 0 { b.ctl[j] = place_constant(c, nil, b) }
+    }
+  }
+}

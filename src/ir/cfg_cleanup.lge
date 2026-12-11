@@ -1,0 +1,123 @@
+// Removes branches, edges and blocks that do nothing.
+
+fn cleanup_branch(b *Block) bool {
+  if b.kind == B_BRANCH && b.fused == BR_BOOL {
+    c := resolve(b.ctl[0])
+    b.ctl[0] = c
+    drop := -1
+    if is_const(c) {
+      drop = 1
+      if c.imm == 0 { drop = 0 }
+    } else if b.succs.at[0] == b.succs.at[1] {
+      drop = 1
+    }
+    if drop < 0 { return false }
+    s := b.succs.at[drop]
+    remove_succ(b, drop)
+    remove_pred(s, pred_index(s, b))
+    b.kind = B_JUMP
+    b.ctl = b.ctl[0:0]
+    return true
+  }
+  if b.kind == B_SWITCH {
+    c := resolve(b.ctl[0])
+    b.ctl[0] = c
+    if !is_const(c) { return false }
+    k := 0
+    i := c.imm - b.imm
+    if i >= 0 && i < b.table.len { k = b.table[i] }
+    keep := b.succs.at[k]
+    for j := 0; j < b.succs.n; j++ {
+      if j != k { remove_pred(b.succs.at[j], pred_index(b.succs.at[j], b)) }
+    }
+    b.succs.n = 1
+    b.succs.at[0] = keep
+    b.kind = B_JUMP
+    b.ctl = b.ctl[0:0]
+    return true
+  }
+  return false
+}
+
+// Absorbs the only successor when nothing else jumps to it.
+fn merge_successor(b *Block) bool {
+  if b.kind != B_JUMP { return false }
+  s := b.succs.at[0]
+  if s.preds.n != 1 || s == b || s == F.entry { return false }
+  for v := s.first; v != nil; {
+    next := v.next
+    if v.op == O_PHI { replace(v, v.args[0]) } else { append(b, v) }
+    v = next
+  }
+  s.first = nil
+  s.last = nil
+  b.kind = s.kind
+  b.ctl = s.ctl
+  b.cond = s.cond
+  b.wide = s.wide
+  b.imm = s.imm
+  b.table = s.table
+  b.succs = s.succs
+  for i := 0; i < b.succs.n; i++ {
+    t := b.succs.at[i]
+    t.preds.at[pred_index(t, s)] = b
+  }
+  s.kind = B_TRAP
+  var none Blocks
+  s.succs = none
+  s.preds = none
+  return true
+}
+
+// Sends the predecessors of an empty block straight to its successor.
+fn bypass(b *Block) bool {
+  if b.kind != B_JUMP || b.first != nil || b == F.entry { return false }
+  s := b.succs.at[0]
+  if s == b || b.preds.n == 0 { return false }
+  // A preheader has to survive, or loop passes would keep recreating it.
+  if s.loop != nil && s.loop.header == s && !in_loop(b, s.loop) { return false }
+  k := pred_index(s, b)
+  for i := 0; i < b.preds.n; i++ {
+    p := b.preds.at[i]
+    if p.kind == B_SWITCH { return false }
+    for j := 0; j < s.preds.n; j++ {
+      if s.preds.at[j] == p && !phi_arg_same(s, j, k) { return false }
+    }
+  }
+  extra := b.preds.n - 1
+  for v := s.first; v != nil && v.op == O_PHI; v = v.next {
+    args := make(&ga, *Value, s.preds.n + extra)
+    for i := 0; i < s.preds.n; i++ { args[i] = v.args[i] }
+    for i := 0; i < extra; i++ { args[s.preds.n + i] = v.args[k] }
+    v.args = args
+  }
+  for i := 0; i < b.preds.n; i++ {
+    p := b.preds.at[i]
+    for j := 0; j < p.succs.n; j++ {
+      if p.succs.at[j] == b {
+        p.succs.at[j] = s
+        break
+      }
+    }
+    if i == 0 { s.preds.at[k] = p } else { push_block(&s.preds, p) }
+  }
+  b.preds.n = 0
+  b.succs.n = 0
+  b.kind = B_TRAP
+  return true
+}
+
+fn cleanup_cfg(f *Func) {
+  changed := true
+  for changed {
+    changed = false
+    for i := 0; i < f.blocks.n; i++ {
+      b := f.blocks.at[i]
+      if b != f.entry && b.preds.n == 0 { continue }
+      if cleanup_branch(b) { changed = true }
+      for merge_successor(b) { changed = true }
+      if bypass(b) { changed = true }
+    }
+    compute_order(f)
+  }
+}

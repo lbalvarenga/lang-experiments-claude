@@ -1,0 +1,226 @@
+// Machine code. Each selected value becomes one instruction, or a few for the
+// operations AArch64 doesn't have.
+
+fn shifted(v *Value) int {
+  if v.sh < SH_SXTW { return v.sh << 22 | v.amt << 10 }
+  return 0
+}
+
+fn emit_arith(v *Value, op int) {
+  // Shifted-register form, then extended-register, then immediate.
+  wide := sf(v.type == MX)
+  if v.args.len == 1 {
+    rn := use(v.args[0])
+    x := v.imm
+    if x >> 12 != 0 { x = x >> 12 | 1 << 12 }
+    put(op ^ 0x1a000000 | wide | x << 10 | rn << 5 | def(v))
+    return
+  }
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  if v.sh == SH_SXTW {
+    op3(op | wide | 0x20c000 | v.amt << 10, def(v), rn, rm)
+    return
+  }
+  op3(op | wide | shifted(v), def(v), rn, rm)
+}
+
+fn emit_logic(v *Value, reg_op int, imm_op int) {
+  wide := sf(v.type == MX)
+  rn := use(v.args[0])
+  if v.args.len == 1 {
+    put(imm_op | wide | encode_mask(v.imm, type_bits(v.type)) << 10 | rn << 5 | def(v))
+    return
+  }
+  rm := use(v.args[1])
+  op3(reg_op | wide | shifted(v), def(v), rn, rm)
+}
+
+fn emit_shift(v *Value, reg_op int) {
+  wide := v.type == MX
+  bits := type_bits(v.type)
+  rn := use(v.args[0])
+  if v.args.len == 2 {
+    rm := use(v.args[1])
+    op3(reg_op | sf(wide), def(v), rn, rm)
+    return
+  }
+  rd := def(v)
+  switch v.op {
+  case O_SHL: put_bitfield(false, wide, rd, rn, (bits - v.imm) & (bits - 1), bits - 1 - v.imm)
+  case O_SHR: put_bitfield(false, wide, rd, rn, v.imm, bits - 1)
+  case O_SAR: put_bitfield(true, wide, rd, rn, v.imm, bits - 1)
+  case O_ROR:
+    op := 0x13800000
+    if wide { op = 0x93c00000 }
+    put(op | rn << 16 | v.imm << 10 | rn << 5 | rd)
+  }
+}
+
+fn emit_binary(v *Value, op int) {
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  op3(op, def(v), rn, rm)
+}
+
+fn emit_unary(v *Value, op int) {
+  rn := use(v.args[0])
+  op3(op, def(v), rn, 0)
+}
+
+fn emit_triple(v *Value, op int) {
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  ra := use(v.args[2])
+  op3(op | ra << 10, def(v), rn, rm)
+}
+
+fn emit_remainder(v *Value, div int) {
+  wide := sf(v.type == MX)
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  op3(div | wide, 18, rn, rm)
+  op3(0x1b008000 | wide | rn << 10, def(v), 18, rm)
+}
+
+fn set_flags(test int, wide bool, imm int, args []*Value) {
+  w := sf(wide)
+  rn := use(args[0])
+  if test == BR_FCMP {
+    if args.len == 1 {
+      put(0x1e602008 | rn << 5)
+    } else {
+      op3(0x1e602000, 0, rn, use(args[1]))
+    }
+    return
+  }
+  if test == BR_TST {
+    bits := 32
+    if wide { bits = 64 }
+    put(0x7200001f | w | encode_mask(imm, bits) << 10 | rn << 5)
+    return
+  }
+  if args.len == 2 {
+    op3(0x6b00001f | w, 0, rn, use(args[1]))
+    return
+  }
+  op := 0x7100001f
+  if imm < 0 {
+    op = 0x3100001f
+    imm = -imm
+  }
+  if imm >> 12 != 0 { imm = imm >> 12 | 1 << 12 }
+  put(op | w | imm << 10 | rn << 5)
+}
+
+fn emit_select(v *Value) {
+  set_flags(v.test, v.wide, v.imm, v.args[2:])
+  int_temp = 16
+  fp_temp = 32 + 29
+  rn := use(v.args[0])
+  rm := use(v.args[1])
+  if v.type == MD {
+    op3(0x1e600c00 | v.cond << 12, def(v), rn, rm)
+    return
+  }
+  op := 0x1a800000
+  if v.amt == 1 { op = 0x1a800400 }
+  op3(op | sf(v.type == MX) | v.cond << 12, def(v), rn, rm)
+}
+
+fn emit_value(v *Value) {
+  int_temp = 16
+  fp_temp = 32 + 29
+  if v.type == MQ && v.op != O_PHI && v.op != O_LOAD && v.op != O_MOVE {
+    emit_vector(v)
+    return
+  }
+  wide := sf(v.type == MX)
+  from := sf(v.wide)
+  switch v.op {
+  case O_PHI, O_PARAM, O_RES2: return
+  case O_MOVE:
+    add_move(location(web_of(v)), v.args[0])
+    resolve_moves()
+    return
+  case O_STORE:
+    emit_memory(v)
+    return
+  case O_CALL, O_SYSCALL:
+    emit_call(v)
+    return
+  case O_CONST, O_FCONST:
+    w := web_of(v)
+    if w.reg >= 0 { rematerialize(w.reg, v) } else if w.remat == nil {
+      put_const(16, v.imm, v.op == O_FCONST || v.type == MX)
+      frame_store(16, spill_base + w.slot * 8)
+    }
+    return
+  case O_SLOT:
+    if v.uses == 0 || web_of(v).reg < 0 && web_of(v).remat != nil { return }
+    put_add_imm(def(v), SP, slot_offset(v))
+  case O_ADD: emit_arith(v, 0x0b000000)
+  case O_SUB: emit_arith(v, 0x4b000000)
+  case O_AND: emit_logic(v, 0x0a000000, 0x12000000)
+  case O_OR: emit_logic(v, 0x2a000000, 0x32000000)
+  case O_XOR: emit_logic(v, 0x4a000000, 0x52000000)
+  case O_BIC: emit_logic(v, 0x0a200000, 0)
+  case O_ORN: emit_logic(v, 0x2a200000, 0)
+  case O_NOT:
+    rm := use(v.args[0])
+    op3(0x2a2003e0 | wide, def(v), 0, rm)
+  case O_NEG:
+    rm := use(v.args[0])
+    op3(0x4b0003e0 | wide | shifted(v), def(v), 0, rm)
+  case O_MUL: emit_binary(v, 0x1b007c00 | wide)
+  case O_SDIV: emit_binary(v, 0x1ac00c00 | wide)
+  case O_UDIV: emit_binary(v, 0x1ac00800 | wide)
+  case O_SREM: emit_remainder(v, 0x1ac00c00)
+  case O_UREM: emit_remainder(v, 0x1ac00800)
+  case O_MULHU: emit_binary(v, 0x9bc07c00)
+  case O_MULHS: emit_binary(v, 0x9b407c00)
+  case O_SHL: emit_shift(v, 0x1ac02000)
+  case O_SHR: emit_shift(v, 0x1ac02400)
+  case O_SAR: emit_shift(v, 0x1ac02800)
+  case O_ROR: emit_shift(v, 0x1ac02c00)
+  case O_MADD: emit_triple(v, 0x1b000000 | wide)
+  case O_MSUB: emit_triple(v, 0x1b008000 | wide)
+  case O_UBFX:
+    rn := use(v.args[0])
+    put_bitfield(false, v.type == MX, def(v), rn, v.imm, v.imm + v.amt - 1)
+  case O_CLZ: emit_unary(v, 0xdac01000)
+  case O_RBIT: emit_unary(v, 0xdac00000)
+  case O_SEXT:
+    rn := use(v.args[0])
+    put_bitfield(true, v.type == MX, def(v), rn, 0, v.imm - 1)
+  case O_ZEXT32, O_TRUNC:
+    rm := use(v.args[0])
+    op3(0x2a0003e0, def(v), 0, rm)
+  case O_ICMP, O_FCMP:
+    test := v.test
+    if v.op == O_FCMP { test = BR_FCMP }
+    set_flags(test, v.wide, v.imm, v.args)
+    put(0x1a9f07e0 | (v.cond ^ 1) << 12 | def(v))
+  case O_CSEL: emit_select(v)
+  case O_FADD: emit_binary(v, 0x1e602800)
+  case O_FSUB: emit_binary(v, 0x1e603800)
+  case O_FMUL: emit_binary(v, 0x1e600800)
+  case O_FDIV: emit_binary(v, 0x1e601800)
+  case O_FNEG: emit_unary(v, 0x1e614000)
+  case O_FABS: emit_unary(v, 0x1e60c000)
+  case O_FSQRT: emit_unary(v, 0x1e61c000)
+  case O_FMADD: emit_triple(v, 0x1f400000)
+  case O_FMSUB: emit_triple(v, 0x1f408000)
+  case O_FNMSUB: emit_triple(v, 0x1f608000)
+  case O_ITOF: emit_unary(v, 0x1e620000 | from)
+  case O_UTOF: emit_unary(v, 0x1e630000 | from)
+  case O_FTOI: emit_unary(v, 0x1e780000 | from)
+  case O_FTOU: emit_unary(v, 0x1e790000 | from)
+  case O_FBITS: emit_unary(v, 0x9e660000)
+  case O_BITSF: emit_unary(v, 0x9e670000)
+  case O_VSUM: emit_sum(v)
+  case O_LOAD: emit_memory(v)
+  default: die("cannot encode this operation")
+  }
+  finish(v)
+}

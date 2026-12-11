@@ -1,0 +1,191 @@
+// Ends of blocks. Small blocks are repeated in place of a jump to them.
+
+var far_branches bool
+
+fn emit_moves(b *Block) {
+  if b.kind != B_JUMP { return }
+  s := b.succs.at[0]
+  k := pred_index(s, b)
+  for v := s.first; v != nil && v.op == O_PHI; v = v.next {
+    if v.web != nil { add_move(location(web_of(v)), v.args[k]) }
+  }
+  resolve_moves()
+}
+
+fn has_moves(b *Block) bool {
+  s := b.succs.at[0]
+  k := pred_index(s, b)
+  for v := s.first; v != nil && v.op == O_PHI; v = v.next {
+    a := v.args[k]
+    if a.block == nil || web_of(a) != web_of(v) && location(web_of(a)) != location(web_of(v)) { return true }
+    if web_of(a).remat != nil && web_of(a).reg < 0 { return true }
+  }
+  return false
+}
+
+fn is_empty(b *Block) bool {
+  if b == frame_at { return false }
+  for v := b.first; v != nil; v = v.next {
+    if v.op != O_PHI && v.op != O_PARAM && !(v.op == O_SLOT && v.uses == 0) { return false }
+  }
+  return true
+}
+
+// Where a branch to b ends up once blocks with nothing in them are skipped.
+fn destination(b *Block) *Block {
+  for n := 0; n < 8 && b.kind == B_JUMP && is_empty(b) && !has_moves(b); n++ { b = b.succs.at[0] }
+  return b
+}
+
+fn next_block(f *Func, i int) *Block {
+  for i++; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if !(b.kind == B_JUMP && destination(b) != b) { return b }
+  }
+  return nil
+}
+
+// Flags that make a condition hold.
+fn flags_for(cond int) int {
+  switch cond {
+  case C_EQ, C_LE: return 4
+  case C_HS, C_HI: return 2
+  case C_MI, C_LT: return 8
+  }
+  return 0
+}
+
+// Afterwards cond2 holds exactly when the joined condition does.
+fn emit_joined(b *Block) {
+  set_flags(b.fused, b.wide, b.imm, b.ctl[0:b.n1])
+  int_temp = 16
+  rest := b.ctl[b.n1:]
+  // The second comparison only runs when the first hasn't settled it.
+  when := b.cond
+  otherwise := flags_for(b.cond2 ^ 1)
+  if b.joined == O_OR {
+    when = b.cond ^ 1
+    otherwise = flags_for(b.cond2)
+  }
+  op := 0x7a400000 | sf(b.wide2) | when << 12 | otherwise
+  rn := use(rest[0]) << 5
+  if rest.len == 2 {
+    put(op | use(rest[1]) << 16 | rn)
+  } else if b.imm2 < 0 {
+    put((op ^ 0x40000000) | 0x800 | -b.imm2 << 16 | rn)
+  } else {
+    put(op | 0x800 | b.imm2 << 16 | rn)
+  }
+}
+
+fn emit_branch(b *Block, next *Block, copies int) {
+  yes := destination(b.succs.at[0])
+  no := destination(b.succs.at[1])
+  cond := b.cond
+  if yes == next {
+    t := yes
+    yes = no
+    no = t
+    cond = cond ^ 1
+  }
+  int_temp = 16
+  fp_temp = 32 + 29
+  if b.fused == BR_ZERO || b.fused == BR_BIT {
+    negate := cond & 1
+    if b.fused == BR_BIT && !far_branches {
+      put_branch(0x36000000 | negate << 24 | (b.imm >> 5) << 31 | (b.imm & 31) << 19 | use(b.ctl[0]), yes)
+    } else if b.fused == BR_BIT {
+      wide := b.imm > 31
+      bits := 32
+      if wide { bits = 64 }
+      put(0x7200001f | sf(wide) | encode_mask(1 << b.imm, bits) << 10 | use(b.ctl[0]) << 5)
+      put_branch(0x54000000 | cond, yes)
+    } else {
+      put_branch(0x34000000 | sf(b.wide) | negate << 24 | use(b.ctl[0]), yes)
+    }
+  } else if b.joined != 0 {
+    emit_joined(b)
+    c := b.cond2
+    if yes != destination(b.succs.at[0]) { c = c ^ 1 }
+    put_branch(0x54000000 | c, yes)
+  } else {
+    set_flags(b.fused, b.wide, b.imm, b.ctl)
+    put_branch(0x54000000 | cond, yes)
+  }
+  go_to(no, next, copies)
+}
+
+const COPY_MAX = 8
+const COPY_DEPTH = 2
+
+fn copy_cost(b *Block) int {
+  n := 1
+  for v := b.first; v != nil; v = v.next {
+    if v.op == O_CALL || v.op == O_SYSCALL { return COPY_MAX + 1 }
+    if v.op != O_PHI && v.op != O_PARAM { n++ }
+  }
+  return n + b.succs.n
+}
+
+// Ends a block that continues at `to`. Rather than jumping to a small block,
+// repeats it in place: that saves the jump, and each copy of its branch gets
+// its own history in the predictor.
+fn go_to(to *Block, next *Block, copies int) {
+  if to == next { return }
+  if copies < COPY_DEPTH && to.depth > 0 && to != frame_at && to.kind != B_SWITCH && copy_cost(to) <= COPY_MAX {
+    pair_ok = 0
+    for v := to.first; v != nil; v = v.next { emit_value(v) }
+    pair_ok = 0
+    emit_terminator(to, next, copies + 1)
+    return
+  }
+  put_branch(0x14000000, to)
+}
+
+fn emit_switch(b *Block, next *Block) {
+  int_temp = 16
+  wide := sf(b.ctl[0].type == MX)
+  x := use(b.ctl[0])
+  if b.imm != 0 {
+    if fits_arith(b.imm) && b.imm < 4096 {
+      put(0x51000000 | wide | b.imm << 10 | x << 5 | 17)
+    } else {
+      put_const(18, b.imm, b.ctl[0].type == MX)
+      op3(0x4b000000 | wide, 17, x, 18)
+    }
+    x = 17
+  }
+  last := b.table.len - 1
+  if last > 4095 { die("switch table is too large") }
+  put(0x7100001f | wide | last << 10 | x << 5)
+  otherwise := destination(b.succs.at[0])
+  put_branch(0x54000000 | C_HI, otherwise)
+  // The table holds offsets from itself and sits right after the jump.
+  put(0x10000000 | 4 << 5 | 18)
+  op3(0xb8a07800, 16, 18, x)
+  op3(0x8b000000, 16, 18, 16)
+  put(0xd61f0000 | 16 << 5)
+  for i := 0; i < b.table.len; i++ {
+    put_branch(i << 2 | 2, destination(b.succs.at[b.table[i]]))
+  }
+}
+
+fn emit_terminator(b *Block, next *Block, copies int) {
+  switch b.kind {
+  case B_JUMP:
+    emit_moves(b)
+    go_to(destination(b.succs.at[0]), next, copies)
+  case B_BRANCH: emit_branch(b, next, copies)
+  case B_SWITCH: emit_switch(b, next)
+  case B_TRAP: put(0xd4200000)
+  case B_RET:
+    for j := 0; j < b.ctl.len; j++ {
+      r := j
+      if b.ctl[j].type == MD { r = 32 }
+      add_move(r, b.ctl[j])
+      wrote(r)
+    }
+    resolve_moves()
+    emit_epilogue(b)
+  }
+}

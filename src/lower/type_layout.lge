@@ -1,0 +1,49 @@
+// Sizes, field offsets, and types as written in the source.
+
+fn layout(t *Type) {
+  if t.kind == TY_ARRAY && t.size == 0 {
+    layout(t.elem)
+    t.size = t.elem.size * t.len
+    t.align = t.elem.align
+  }
+  if t.kind != TY_STRUCT || t.align != 0 { return }
+  if t.busy { fatal(t.node.tok, "struct contains itself", t.name.s) }
+  t.busy = true
+  off := 0
+  align := 1
+  tail := &t.fields
+  for n := t.node.list; n != nil; n = n.next {
+    for f := t.fields; f != nil; f = f.next {
+      if f.name == n.name { fatal(n.tok, "duplicate field", n.name.s) }
+    }
+    f := new(&ga, Field)
+    f.name = n.name
+    f.type = eval_type(n.a)
+    layout(f.type)
+    off = (off + f.type.align - 1) & -f.type.align
+    f.off = off
+    off += f.type.size
+    if f.type.align > align { align = f.type.align }
+    *tail = f
+    tail = &f.next
+  }
+  t.align = align
+  t.size = (off + align - 1) & -align
+  t.busy = false
+}
+
+fn eval_type(n *Node) *Type {
+  switch n.kind {
+  case N_TPTR: return pointer_to(eval_type(n.a))
+  case N_TSLICE: return slice_of(eval_type(n.a))
+  case N_TARRAY:
+    t := new_type(TY_ARRAY, 0)
+    t.len = eval_const_int(n.b)
+    if t.len <= 0 { fatal(n.tok, "array length must be positive", "") }
+    t.elem = eval_type(n.a)
+    return t
+  }
+  s := n.name.sym
+  if s == nil || s.kind != S_TYPE { fatal(n.tok, "unknown type", n.name.s) }
+  return s.type
+}

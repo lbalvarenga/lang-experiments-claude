@@ -1,0 +1,19 @@
+// Small helpers for integers and masks.
+
+fn smaller(a int, b int) int {
+  if a < b { return a }
+  return b
+}
+
+fn larger(a int, b int) int {
+  if a > b { return a }
+  return b
+}
+
+fn is_pow2(x int) bool { return x > 0 && x & (x - 1) == 0 }
+fn log2(x int) int { return ctz(x as u64) }
+
+fn low_mask(bits int) int {
+  if bits >= 64 { return -1 }
+  return (1 << bits) - 1
+}

@@ -1,0 +1,170 @@
+// SSA intermediate representation. Machine types are MW (32-bit integer, upper
+// register half always zero), MX (64-bit integer or pointer), MD (double) and MQ (a
+// 128-bit vector, divided as v.lane says).
+// Values narrower than 32 bits are kept extended in an MW.
+
+enum { MV, MW, MX, MD, MQ }
+
+enum {
+  O_COPY, O_CONST, O_FCONST, O_PARAM, O_PHI, O_SLOT,
+  // Pure operations, O_ADD to O_VSUM. After instruction selection the second
+  // operand of most of them may be missing (an immediate in imm) or modified
+  // by sh/amt.
+  O_ADD, O_SUB, O_MUL, O_SDIV, O_UDIV, O_SREM, O_UREM,
+  O_AND, O_OR, O_XOR, O_SHL, O_SHR, O_SAR, O_ROR, O_MULHU, O_MULHS,
+  O_NEG, O_NOT, O_CLZ, O_RBIT, O_SEXT, O_ZEXT32, O_TRUNC,
+  O_ICMP, O_FCMP, O_SELECT,
+  O_FADD, O_FSUB, O_FMUL, O_FDIV, O_FNEG, O_FABS, O_FSQRT,
+  O_ITOF, O_UTOF, O_FTOI, O_FTOU, O_FBITS, O_BITSF,
+  // Introduced by instruction selection.
+  O_MADD, O_MSUB, O_BIC, O_ORN, O_UBFX, O_FMADD, O_FMSUB, O_FNMSUB, O_CSEL, O_MOVE,
+  O_VDUP, O_VSUM,
+  O_LOAD, O_STORE, O_CALL, O_RES2, O_SYSCALL
+}
+
+// AArch64 condition codes. Flipping the low bit negates.
+enum {
+  C_EQ, C_NE, C_HS, C_LO, C_MI, C_PL, C_HI = 8, C_LS, C_GE, C_LT, C_GT, C_LE
+}
+
+// Memory access kinds, and the alias classes the language defines.
+enum { M_U8, M_S8, M_U16, M_S16, M_32, M_64, M_D, M_SW, M_Q }  // M_SW: 32 bits, sign-extended to 64
+enum { A_ANY, A_16, A_32, A_INT, A_PTR, A_F64 }
+
+// Operand modifiers.
+enum { SH_LSL, SH_LSR, SH_ASR, SH_ROR, SH_SXTW, SH_UXTW }
+
+enum { L_B, L_H, L_S, L_D, L_F }
+
+struct Value {
+  op int
+  type int
+  imm int    // constant, offset, parameter index, slot size or bit position
+  cond int
+  wide bool  // comparisons and conversions: the operand is 64 bits
+  mem int
+  lane int
+  alias int
+  root *Sym  // the variable being accessed, when it's known
+  sh int
+  amt int
+  test int   // O_CSEL: one of BR_*
+  args []*Value
+  func *Func
+  block *Block
+  prev *Value
+  next *Value
+  id int
+  uses int
+  split bool   // a move made by live-range splitting
+  // Scratch for whichever pass is running.
+  link *Value
+  mark int
+  // The verifier's own.
+  seen int
+  place int
+  v_uses int
+  // Register allocation.
+  web *Web
+  off int    // O_SLOT: place in the frame
+  pos int
+}
+
+enum { B_JUMP, B_BRANCH, B_SWITCH, B_RET, B_TRAP }
+
+struct Block {
+  kind int
+  // B_BRANCH: the condition, or after selection the operands compared by cond.
+  ctl []*Value
+  cond int
+  wide bool
+  imm int
+  fused int      // BR_*: how the branch tests its operands
+  // A second test joined to the first with && or ||, on the operands after
+  // the first n1. Compiles to ccmp.
+  joined int     // O_AND, O_OR or 0
+  n1 int
+  cond2 int
+  wide2 bool
+  imm2 int
+  table []int    // B_SWITCH: successor index for ctl[0] - imm
+  succs Blocks
+  preds Blocks
+  first *Value
+  last *Value
+  id int
+  order int
+  idom *Block
+  dom_first *Block
+  dom_next *Block
+  frontier Blocks
+  // The verifier's own.
+  seen int
+  v_order int
+  v_in int
+  v_out int
+  v_idom *Block
+  v_child *Block
+  v_sibling *Block
+  consts *Value
+  avail *Value
+  dom_in int
+  dom_out int
+  loop *Loop
+  depth int
+  freq int
+  link *Block
+  mark int
+  start int
+  end int
+  code int
+}
+
+// How a conditional branch or select tests its operands: compare integers,
+// compare floats, compare a register with zero, test bit imm, or test a mask.
+enum { BR_BOOL, BR_CMP, BR_FCMP, BR_ZERO, BR_BIT, BR_TST }
+
+struct Blocks {
+  at []*Block
+  n int
+}
+
+struct Values {
+  at []*Value
+  n int
+}
+
+struct Loop {
+  header *Block
+  parent *Loop
+  next *Loop
+  blocks Blocks
+  depth int
+  inner bool
+}
+
+struct Func {
+  name *Name
+  node *Node
+  ret *Type
+  params []*Type
+  words int
+  entry *Block
+  blocks Blocks   // reachable blocks in reverse postorder
+  loops *Loop     // innermost first
+  nvalues int
+  nblocks int
+  trap *Block
+  state int
+  no_inline bool
+  no_return bool
+  recursive bool
+  callers int
+  size int
+  clobbers int
+  code int
+  code_end int
+  next *Func
+}
+
+var F *Func

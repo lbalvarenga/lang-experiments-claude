@@ -1,5 +1,5 @@
 CC = gcc
-SRC = lib/std.lge $(sort $(wildcard src/*.lge))
+SRC = lib/std.lge $(sort $(shell find src -name '*.lge'))
 
 all: build/lgec
 
@@ -23,6 +23,7 @@ build/lgec: build/stage3
 	cp build/stage3 $@
 
 test: build/lgec
+	python3 tests/layers.py
 	python3 tests/run.py
 	python3 tests/mutants.py
 	python3 tests/fuzz.py 1000

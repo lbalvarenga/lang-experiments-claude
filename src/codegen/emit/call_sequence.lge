@@ -1,0 +1,49 @@
+// Function and system calls.
+
+fn has_calls(f *Func) bool {
+  for i := 0; i < f.blocks.n; i++ {
+    for v := f.blocks.at[i].first; v != nil; v = v.next {
+      if v.op == O_CALL { return true }
+    }
+  }
+  return false
+}
+
+fn emit_call(v *Value) {
+  ints := 0
+  floats := 0
+  if v.op == O_SYSCALL {
+    for i := 1; i < 7; i++ { add_move(i - 1, v.args[i]) }
+    add_move(8, v.args[0])
+    resolve_moves()
+    put(0xd4000001)
+    regs_written |= 0x13f
+  } else {
+    for i := 0; i < v.args.len; i++ {
+      if v.args[i].type == MD {
+        add_move(32 + floats, v.args[i])
+        floats++
+      } else {
+        add_move(ints, v.args[i])
+        ints++
+      }
+    }
+    resolve_moves()
+    fix := new(&ga, Fixup)
+    fix.at = ncode
+    fix.func = v.func
+    fix.next = call_fixups
+    call_fixups = fix
+    put(0x94000000)
+    wrote(LR)
+    regs_written |= callee_clobbers(v.func) & CALLER_SAVED
+  }
+  // Collect the results, which may want to swap places.
+  second := v.next
+  if v.type == MV { return }
+  from := 0
+  if v.type == MD { from = 32 }
+  add_result(v, from)
+  if second != nil && second.op == O_RES2 { add_result(second, 1) }
+  resolve_moves()
+}

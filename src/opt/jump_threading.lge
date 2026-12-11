@@ -1,0 +1,253 @@
+// Removes branches whose outcome is already known, either everywhere (a
+// dominating test decided it) or on the way in from one predecessor, in which
+// case that predecessor gets its own copy of the block.
+
+// ---- Decided by a dominating test ----
+
+const THREAD_BLOCK_MAX = 8
+const THREAD_GROWTH_MAX = 120
+
+// What "x cond1 c1" being true says about "x cond2 c2": 1, 0, or -1 for nothing.
+fn implied(cond1 int, c1 *Value, cond2 int, c2 *Value) int {
+  if c1 == c2 || is_const(c1) && is_const(c2) && c1.imm == c2.imm {
+    if cond1 == cond2 { return 1 }
+    if cond1 == cond2 ^ 1 { return 0 }
+  }
+  if cond1 == C_EQ && is_const(c1) && is_const(c2) {
+    if eval_cond(cond2, c1.imm, c2.imm) { return 1 }
+    return 0
+  }
+  return -1
+}
+
+fn same_operand(a *Value, b *Value) bool {
+  return a == b || is_const(a) && is_const(b) && a.imm == b.imm
+}
+
+// Whether the comparison c is known to hold at the start of b.
+fn known_at(b *Block, c *Value) int {
+  for n := 0; b.idom != nil && n < 40; n++ {
+    if b.preds.n == 1 {
+      p := b.preds.at[0]
+      if p.kind == B_BRANCH && p.succs.at[0] != p.succs.at[1] {
+        r := known_on_edge(p, b, c)
+        if r >= 0 { return r }
+      }
+    }
+    b = b.idom
+  }
+  return -1
+}
+
+fn known_on_edge(p *Block, to *Block, c *Value) int {
+  d := resolve(p.ctl[0])
+  if d == c {
+    if p.succs.at[0] == to { return 1 }
+    return 0
+  }
+  if d.op != O_ICMP || d.wide != c.wide || !same_operand(resolve(d.args[0]), resolve(c.args[0])) { return -1 }
+  cond := d.cond
+  if p.succs.at[0] != to { cond = cond ^ 1 }
+  return implied(cond, resolve(d.args[1]), c.cond, resolve(c.args[1]))
+}
+
+fn remove_decided(f *Func) bool {
+  any := false
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if b.kind != B_BRANCH { continue }
+    c := resolve(b.ctl[0])
+    if c.op != O_ICMP { continue }
+    r := known_at(b, c)
+    if r < 0 { continue }
+    b.ctl[0] = const_value(MW, r)
+    any = true
+  }
+  return any
+}
+
+// ---- Decided by the way in ----
+
+fn block_cost(b *Block) int {
+  n := 0
+  for v := b.first; v != nil; v = v.next {
+    if v.op == O_CALL || v.op == O_SYSCALL || v.op == O_SLOT || v.op == O_RES2 { return 1000 }
+    if v.op != O_PHI { n++ }
+  }
+  return n
+}
+
+// Whether a copy of b for predecessor i would lead somewhere: b or a block it
+// leads to tests a phi of b that's constant on that edge.
+fn pays_off(b *Block, i int) bool {
+  for v := b.first; v != nil && v.op == O_PHI; v = v.next {
+    if !is_const(resolve(v.args[i])) { continue }
+    if v.mark == order_mark { return true }
+  }
+  return false
+}
+
+fn mark_tested(f *Func) {
+  order_mark++
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if b.kind != B_BRANCH { continue }
+    c := resolve(b.ctl[0])
+    if c.op != O_ICMP || !is_const(resolve(c.args[1])) { continue }
+    x := resolve(c.args[0])
+    // The test has to come soon after the phi, not in some later loop.
+    if x.op == O_PHI && x.block.depth == b.depth { x.mark = order_mark }
+  }
+}
+
+fn slot_mem(type int) int {
+  if type == MD { return M_D }
+  if type == MW { return M_32 }
+  return M_64
+}
+
+fn slot_store(slot *Value, x *Value) *Value {
+  s := value2(O_STORE, MV, x, slot)
+  s.mem = slot_mem(x.type)
+  return s
+}
+
+fn slot_load(slot *Value, type int) *Value {
+  l := value1(O_LOAD, type, slot)
+  l.mem = slot_mem(type)
+  return l
+}
+
+// Reroutes uses of v outside its block through a stack slot, which promote()
+// later turns back into values and phis. Returns nil when there are none.
+fn demote_outside(f *Func, v *Value) *Value {
+  slot := nil as *Value
+  b := v.block
+  for i := 0; i < f.blocks.n; i++ {
+    u := f.blocks.at[i]
+    for x := u.first; x != nil; x = x.next {
+      for j := 0; j < x.args.len; j++ {
+        if resolve(x.args[j]) != v { continue }
+        at := u
+        if x.op == O_PHI { at = u.preds.at[j] }
+        if at == b { continue }
+        if slot == nil { slot = prepend(f.entry, new_slot()) }
+        l := slot_load(slot, v.type)
+        if x.op == O_PHI { append(at, l) } else { insert_before(x, l) }
+        x.args[j] = l
+      }
+    }
+    if u == b { continue }
+    for j := 0; j < u.ctl.len; j++ {
+      if resolve(u.ctl[j]) != v { continue }
+      if slot == nil { slot = prepend(f.entry, new_slot()) }
+      u.ctl[j] = append(u, slot_load(slot, v.type))
+    }
+  }
+  return slot
+}
+
+fn new_slot() *Value {
+  v := new_value(O_SLOT, MX, 0)
+  v.imm = 8
+  return v
+}
+
+fn copied(v *Value, b *Block) *Value {
+  v = resolve(v)
+  if v.block == b { return v.link }
+  return v
+}
+
+fn after_phis(b *Block, v *Value) {
+  x := b.first
+  for x != nil && x.op == O_PHI { x = x.next }
+  if x == nil { append(b, v) } else { insert_before(x, v) }
+}
+
+// Gives predecessor i of b a private copy.
+fn copy_for_pred(f *Func, b *Block, i int) {
+  p := b.preds.at[i]
+  d := new_block()
+  d.depth = b.depth
+  var body Values
+  for v := b.first; v != nil; v = v.next { push_value(&body, v) }
+  slots := make(&ga, *Value, body.n)
+  for k := 0; k < body.n; k++ {
+    v := body.at[k]
+    if v.type != MV { slots[k] = demote_outside(f, v) }
+  }
+  for k := 0; k < body.n; k++ {
+    v := body.at[k]
+    if v.op == O_PHI { v.link = resolve(v.args[i]) } else {
+      c := clone_value(v)
+      for j := 0; j < v.args.len; j++ { c.args[j] = copied(v.args[j], b) }
+      v.link = append(d, c)
+    }
+  }
+  for k := 0; k < body.n; k++ {
+    if slots[k] == nil { continue }
+    append(d, slot_store(slots[k], body.at[k].link))
+    save := slot_store(slots[k], body.at[k])
+    if body.at[k].op == O_PHI { after_phis(b, save) } else { append(b, save) }
+  }
+  d.kind = b.kind
+  d.imm = b.imm
+  d.table = b.table
+  d.ctl = make(&ga, *Value, b.ctl.len)
+  for j := 0; j < b.ctl.len; j++ { d.ctl[j] = copied(b.ctl[j], b) }
+  for j := 0; j < b.succs.n; j++ {
+    s := b.succs.at[j]
+    k := pred_index(s, b)
+    for v := s.first; v != nil && v.op == O_PHI; v = v.next {
+      args := make(&ga, *Value, s.preds.n + 1)
+      for a := 0; a < s.preds.n; a++ { args[a] = v.args[a] }
+      args[s.preds.n] = copied(v.args[k], b)
+      v.args = args
+    }
+    add_edge(d, s)
+  }
+  for j := 0; j < p.succs.n; j++ {
+    if p.succs.at[j] == b {
+      p.succs.at[j] = d
+      break
+    }
+  }
+  push_block(&d.preds, p)
+  remove_pred(b, i)
+}
+
+fn can_copy(b *Block) bool {
+  if b.kind != B_BRANCH || b.preds.n < 2 || b.loop != nil && b.loop.header == b { return false }
+  if b.succs.at[0] == b.succs.at[1] { return false }
+  return block_cost(b) <= THREAD_BLOCK_MAX
+}
+
+fn thread_once(f *Func, budget *int) bool {
+  mark_tested(f)
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if !can_copy(b) || block_cost(b) > *budget { continue }
+    for j := 0; j < b.preds.n; j++ {
+      if b.preds.at[j].kind == B_SWITCH || !pays_off(b, j) { continue }
+      *budget -= block_cost(b) + 1
+      copy_for_pred(f, b, j)
+      return true
+    }
+  }
+  return false
+}
+
+fn thread_jumps(f *Func) {
+  F = f
+  budget := THREAD_GROWTH_MAX
+  for n := 0; n < 24; n++ {
+    if remove_decided(f) { cleanup_cfg(f) }
+    if !thread_once(f, &budget) { break }
+    compute_order(f)
+    verify(f, "thread_once")
+    promote(f)
+    verify(f, "promote")
+    simplify_func(f)
+  }
+}

@@ -1,0 +1,43 @@
+// How many low bits of a value can be nonzero.
+
+// An upper bound on the number of significant bits, reading v as unsigned.
+fn max_bits(v *Value, fuel int) int {
+  v = resolve(v)
+  all := type_bits(v.type)
+  if v.op == O_CONST {
+    if v.imm < 0 { return all }
+    return 64 - clz(v.imm as u64)
+  }
+  if fuel == 0 { return all }
+  fuel--
+  switch v.op {
+  case O_LOAD:
+    if v.mem == M_U8 { return 8 }
+    if v.mem == M_U16 { return 16 }
+  case O_ICMP, O_FCMP: return 1
+  case O_CLZ: return 7
+  case O_AND: return smaller(max_bits(v.args[0], fuel), max_bits(v.args[1], fuel))
+  case O_OR, O_XOR: return larger(max_bits(v.args[0], fuel), max_bits(v.args[1], fuel))
+  case O_ZEXT32: return max_bits(v.args[0], fuel)
+  case O_TRUNC: return smaller(32, max_bits(v.args[0], fuel))
+  case O_ADD: return smaller(all, larger(max_bits(v.args[0], fuel), max_bits(v.args[1], fuel)) + 1)
+  case O_MUL: return smaller(all, max_bits(v.args[0], fuel) + max_bits(v.args[1], fuel))
+  case O_SELECT: return larger(max_bits(v.args[1], fuel), max_bits(v.args[2], fuel))
+  case O_UDIV: return max_bits(v.args[0], fuel)
+  case O_UREM: return smaller(max_bits(v.args[0], fuel), all)
+  case O_SHR:
+    if is_const(v.args[1]) {
+      return larger(0, max_bits(v.args[0], fuel) - (v.args[1].imm & (all - 1)))
+    }
+    return max_bits(v.args[0], fuel)
+  case O_SHL:
+    if is_const(v.args[1]) {
+      return smaller(all, max_bits(v.args[0], fuel) + (v.args[1].imm & (all - 1)))
+    }
+  case O_PHI:
+    n := 0
+    for i := 0; i < v.args.len; i++ { n = larger(n, max_bits(v.args[i], smaller(fuel, 1))) }
+    return n
+  }
+  return all
+}

@@ -1,0 +1,386 @@
+// Tokens to a syntax tree, by recursive descent. docs/grammar.ebnf is the reference.
+
+var tp int
+
+fn node(kind int) *Node {
+  n := new(&ga, Node)
+  n.kind = kind
+  n.tok = &toks[tp]
+  return n
+}
+
+fn peek() int { return toks[tp].kind }
+
+fn accept(kind int) bool {
+  if toks[tp].kind != kind { return false }
+  tp++
+  return true
+}
+
+fn expect(kind int, what str) {
+  if !accept(kind) {
+    put_str(&stderr, "expected ")
+    put_str(&stderr, what)
+    put_str(&stderr, " before '")
+    put_str(&stderr, toks[tp].text)
+    put_str(&stderr, "'\n")
+    fatal(&toks[tp], "syntax error", "")
+  }
+}
+
+fn parse_name() *Name {
+  n := toks[tp].name
+  expect(T_NAME, "a name")
+  return n
+}
+
+fn end_statement() {
+  if peek() != T_RBRACE { expect(T_SEMI, "a new statement") }
+}
+
+fn parse_type() *Node {
+  n := node(N_TNAME)
+  if accept(T_STAR) {
+    n.kind = N_TPTR
+    n.a = parse_type()
+  } else if accept(T_LBRACK) {
+    n.kind = N_TSLICE
+    if peek() != T_RBRACK {
+      n.kind = N_TARRAY
+      n.b = parse_expr(0)
+    }
+    expect(T_RBRACK, "']'")
+    n.a = parse_type()
+  } else {
+    n.name = parse_name()
+  }
+  return n
+}
+
+fn precedence(kind int) int {
+  switch kind {
+  case T_OROR: return 1
+  case T_ANDAND: return 2
+  case T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE: return 3
+  case T_PLUS, T_MINUS, T_OR, T_XOR: return 4
+  case T_STAR, T_SLASH, T_PERCENT, T_SHL, T_SHR, T_AND: return 5
+  }
+  return 0
+}
+
+fn parse_expr(min int) *Node {
+  l := parse_unary()
+  for accept(T_AS) {
+    l = node_at(N_CAST, &toks[tp - 1], l, nil)
+    l.b = parse_type()
+  }
+  for {
+    t := &toks[tp]
+    p := precedence(t.kind)
+    if p <= min { return l }
+    tp++
+    kind := N_BIN
+    if p <= 2 { kind = N_LOGIC }
+    l = node_at(kind, t, l, parse_expr(p))
+    l.op = t.kind
+  }
+}
+
+fn parse_unary() *Node {
+  t := &toks[tp]
+  switch t.kind {
+  case T_MINUS, T_TILDE, T_NOT:
+    tp++
+    n := node_at(N_UNARY, t, parse_unary(), nil)
+    n.op = t.kind
+    return n
+  case T_STAR:
+    tp++
+    return node_at(N_DEREF, t, parse_unary(), nil)
+  case T_AND:
+    tp++
+    return node_at(N_ADDR, t, parse_unary(), nil)
+  }
+  e := parse_primary()
+  for {
+    t = &toks[tp]
+    if accept(T_DOT) {
+      e = node_at(N_FIELD, t, e, nil)
+      e.name = parse_name()
+    } else if accept(T_LBRACK) {
+      low := nil as *Node
+      if peek() != T_COLON { low = parse_expr(0) }
+      if accept(T_COLON) {
+        e = node_at(N_SLICE, t, e, low)
+        if peek() != T_RBRACK { e.c = parse_expr(0) }
+      } else {
+        e = node_at(N_INDEX, t, e, low)
+      }
+      expect(T_RBRACK, "']'")
+    } else {
+      return e
+    }
+  }
+}
+
+fn parse_primary() *Node {
+  n := node(N_INT)
+  t := n.tok
+  tp++
+  switch t.kind {
+  case T_INT: n.ival = t.val
+  case T_FLOAT:
+    n.kind = N_FLOAT
+    n.ival = t.val
+  case T_STR: n.kind = N_STR
+  case T_TRUE, T_FALSE:
+    n.kind = N_BOOL
+    if t.kind == T_TRUE { n.ival = 1 }
+  case T_NIL: n.kind = N_NIL
+  case T_LPAREN:
+    n = parse_expr(0)
+    expect(T_RPAREN, "')'")
+  case T_SIZEOF:
+    n.kind = N_SIZEOF
+    expect(T_LPAREN, "'('")
+    n.a = parse_type()
+    expect(T_RPAREN, "')'")
+  case T_NEW, T_MAKE:
+    n.kind = N_NEW
+    expect(T_LPAREN, "'('")
+    n.a = parse_expr(0)
+    expect(T_COMMA, "','")
+    n.b = parse_type()
+    if t.kind == T_MAKE {
+      n.kind = N_MAKE
+      expect(T_COMMA, "','")
+      n.c = parse_expr(0)
+    }
+    expect(T_RPAREN, "')'")
+  case T_NAME:
+    n.kind = N_NAME
+    n.name = t.name
+    if accept(T_LPAREN) {
+      n.kind = N_CALL
+      var args NodeList
+      for !accept(T_RPAREN) {
+        append_node(&args, parse_expr(0))
+        if peek() != T_RPAREN { expect(T_COMMA, "','") }
+      }
+      n.list = args.first
+    }
+  default:
+    fatal(t, "expected an expression before", t.text)
+  }
+  return n
+}
+
+fn parse_simple() *Node {
+  t := &toks[tp]
+  if t.kind == T_NAME && toks[tp + 1].kind == T_DEFINE {
+    tp += 2
+    n := node_at(N_DEFINE, t, parse_expr(0), nil)
+    n.name = t.name
+    return n
+  }
+  l := parse_expr(0)
+  t = &toks[tp]
+  if t.kind == T_INC || t.kind == T_DEC {
+    tp++
+    one := node_at(N_INT, t, nil, nil)
+    one.ival = 1
+    n := node_at(N_ASSIGN, t, l, one)
+    n.op = T_PLUS
+    if t.kind == T_DEC { n.op = T_MINUS }
+    return n
+  }
+  if t.kind == T_ASSIGN || t.kind > ASSIGN_OP {
+    tp++
+    n := node_at(N_ASSIGN, t, l, parse_expr(0))
+    if t.kind > ASSIGN_OP { n.op = t.kind - ASSIGN_OP }
+    return n
+  }
+  return node_at(N_EXPR, l.tok, l, nil)
+}
+
+fn parse_block() *Node {
+  n := node(N_BLOCK)
+  expect(T_LBRACE, "'{'")
+  var l NodeList
+  for !accept(T_RBRACE) {
+    if !accept(T_SEMI) { append_node(&l, parse_statement()) }
+  }
+  n.list = l.first
+  return n
+}
+
+fn parse_if() *Node {
+  n := node(N_IF)
+  tp++
+  n.a = parse_expr(0)
+  n.b = parse_block()
+  if accept(T_ELSE) {
+    if peek() == T_IF { n.c = parse_if() } else { n.c = parse_block() }
+  }
+  return n
+}
+
+// a: init, b: condition, c: post, d: body
+fn parse_for() *Node {
+  n := node(N_FOR)
+  tp++
+  if peek() != T_LBRACE {
+    if peek() != T_SEMI { n.a = parse_simple() }
+    if accept(T_SEMI) {
+      if peek() != T_SEMI { n.b = parse_expr(0) }
+      expect(T_SEMI, "';'")
+      if peek() != T_LBRACE { n.c = parse_simple() }
+    } else {
+      if n.a.kind != N_EXPR { fatal(n.tok, "loop condition is not an expression", "") }
+      n.b = n.a.a
+      n.a = nil
+    }
+  }
+  n.d = parse_block()
+  return n
+}
+
+fn parse_switch() *Node {
+  n := node(N_SWITCH)
+  tp++
+  n.a = parse_expr(0)
+  expect(T_LBRACE, "'{'")
+  var cases NodeList
+  for !accept(T_RBRACE) {
+    c := node(N_CASE)
+    var labels NodeList
+    if accept(T_CASE) {
+      append_node(&labels, parse_expr(0))
+      for accept(T_COMMA) { append_node(&labels, parse_expr(0)) }
+    } else {
+      expect(T_DEFAULT, "'case'")
+    }
+    expect(T_COLON, "':'")
+    body := node(N_BLOCK)
+    var l NodeList
+    for peek() != T_CASE && peek() != T_DEFAULT && peek() != T_RBRACE {
+      if !accept(T_SEMI) { append_node(&l, parse_statement()) }
+    }
+    body.list = l.first
+    c.list = labels.first
+    c.a = body
+    append_node(&cases, c)
+  }
+  n.list = cases.first
+  return n
+}
+
+fn parse_var() *Node {
+  tp++
+  n := node(N_VAR)
+  n.name = parse_name()
+  n.a = parse_type()
+  if accept(T_ASSIGN) { n.b = parse_expr(0) }
+  return n
+}
+
+fn parse_statement() *Node {
+  n := node(N_BREAK)
+  switch peek() {
+  case T_LBRACE: n = parse_block()
+  case T_VAR: n = parse_var()
+  case T_IF: n = parse_if()
+  case T_FOR: n = parse_for()
+  case T_SWITCH: n = parse_switch()
+  case T_BREAK: tp++
+  case T_CONTINUE:
+    tp++
+    n.kind = N_CONTINUE
+  case T_RETURN:
+    tp++
+    n.kind = N_RETURN
+    if peek() != T_SEMI && peek() != T_RBRACE { n.a = parse_expr(0) }
+  default: n = parse_simple()
+  }
+  end_statement()
+  return n
+}
+
+fn parse_enum() *Node {
+  n := node(N_ENUM)
+  tp++
+  expect(T_LBRACE, "'{'")
+  var items NodeList
+  for !accept(T_RBRACE) {
+    if accept(T_SEMI) { continue }
+    item := node(N_CONST)
+    item.name = parse_name()
+    if accept(T_ASSIGN) { item.a = parse_expr(0) }
+    append_node(&items, item)
+    for accept(T_SEMI) {}
+    if peek() != T_RBRACE { expect(T_COMMA, "','") }
+  }
+  n.list = items.first
+  return n
+}
+
+fn parse_struct() *Node {
+  tp++
+  n := node(N_STRUCT)
+  n.name = parse_name()
+  expect(T_LBRACE, "'{'")
+  var fields NodeList
+  for !accept(T_RBRACE) {
+    if accept(T_SEMI) { continue }
+    f := node(N_PARAM)
+    f.name = parse_name()
+    f.a = parse_type()
+    append_node(&fields, f)
+    end_statement()
+  }
+  n.list = fields.first
+  return n
+}
+
+fn parse_func() *Node {
+  tp++
+  n := node(N_FUNC)
+  n.name = parse_name()
+  expect(T_LPAREN, "'('")
+  var params NodeList
+  for !accept(T_RPAREN) {
+    p := node(N_PARAM)
+    p.name = parse_name()
+    p.a = parse_type()
+    append_node(&params, p)
+    if peek() != T_RPAREN { expect(T_COMMA, "','") }
+  }
+  n.list = params.first
+  if peek() != T_LBRACE { n.a = parse_type() }
+  n.b = parse_block()
+  return n
+}
+
+fn parse_program() *Node {
+  var l NodeList
+  tp = 0
+  for peek() != T_EOF {
+    if accept(T_SEMI) { continue }
+    switch peek() {
+    case T_CONST:
+      tp++
+      n := node(N_CONST)
+      n.name = parse_name()
+      expect(T_ASSIGN, "'='")
+      n.a = parse_expr(0)
+      append_node(&l, n)
+    case T_ENUM: append_node(&l, parse_enum())
+    case T_STRUCT: append_node(&l, parse_struct())
+    case T_VAR: append_node(&l, parse_var())
+    case T_FN: append_node(&l, parse_func())
+    default: fatal(&toks[tp], "expected a declaration before", toks[tp].text)
+    }
+    end_statement()
+  }
+  return l.first
+}

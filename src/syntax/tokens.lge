@@ -1,0 +1,77 @@
+// Token kinds, interned names and the token list, and errors that point at one.
+
+enum {
+  T_EOF, T_NAME, T_INT, T_FLOAT, T_STR,
+  // Keywords, in the order init_lexer interns them.
+  T_AS, T_BREAK, T_CASE, T_CONST, T_CONTINUE, T_DEFAULT, T_ELSE, T_ENUM, T_FALSE, T_FN, T_FOR,
+  T_IF, T_MAKE, T_NEW, T_NIL, T_RETURN, T_SIZEOF, T_STRUCT, T_SWITCH, T_TRUE, T_VAR,
+  T_LPAREN, T_RPAREN, T_LBRACK, T_RBRACK, T_LBRACE, T_RBRACE, T_COMMA, T_SEMI, T_COLON, T_DOT,
+  T_NOT, T_TILDE, T_INC, T_DEC, T_DEFINE, T_ASSIGN,
+  // Binary operators. T_X + ASSIGN_OP is the token for "X=".
+  T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_AND, T_OR, T_XOR, T_SHL, T_SHR,
+  T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE, T_ANDAND, T_OROR,
+  ASSIGN_OP = 100
+}
+
+struct Name {
+  s str
+  kw int
+  sym *Sym
+  next *Name
+}
+
+struct Token {
+  kind int
+  line int
+  file str
+  name *Name
+  val int
+  text str
+}
+
+var names [4096]*Name
+var toks []Token
+var ntoks int
+
+fn fatal(t *Token, msg str, detail str) {
+  put_str(&stderr, t.file)
+  put_byte(&stderr, ':')
+  put_int(&stderr, t.line)
+  put_str(&stderr, ": ")
+  put_str(&stderr, msg)
+  if detail.len > 0 {
+    put_str(&stderr, " '")
+    put_str(&stderr, detail)
+    put_byte(&stderr, 39)
+  }
+  put_byte(&stderr, '\n')
+  exit(1)
+}
+
+fn intern(s str) *Name {
+  h := 5381
+  for i := 0; i < s.len; i++ { h = h * 33 + s[i] as int }
+  slot := &names[h & 4095]
+  for n := *slot; n != nil; n = n.next {
+    if str_eq(n.s, s) { return n }
+  }
+  n := new(&ga, Name)
+  n.s = s
+  n.next = *slot
+  *slot = n
+  return n
+}
+
+fn push_token(kind int, file str, line int) *Token {
+  if ntoks == toks.len {
+    bigger := make(&ga, Token, ntoks * 2)
+    mem_copy(bigger.ptr as *u8, toks.ptr as *u8, ntoks * sizeof(Token))
+    toks = bigger
+  }
+  t := &toks[ntoks]
+  ntoks++
+  t.kind = kind
+  t.file = file
+  t.line = line
+  return t
+}

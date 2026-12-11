@@ -1,0 +1,128 @@
+// Edges, and dominance computed separately from the passes.
+
+fn count_block(l *Blocks, b *Block) int {
+  n := 0
+  for i := 0; i < l.n; i++ {
+    if l.at[i] == b { n++ }
+  }
+  return n
+}
+
+fn verify_exit(b *Block) {
+  succs := -1
+  low := 0
+  high := 0
+  switch b.kind {
+  case B_JUMP: succs = 1
+  case B_BRANCH:
+    succs = 2
+    low = 1
+    high = 1
+    if verify_stage != STAGE_GENERIC { high = 4 }
+  case B_SWITCH:
+    low = 1
+    high = 1
+    if b.succs.n == 0 { broken(b, nil, "switch without a default") }
+    for i := 0; i < b.table.len; i++ {
+      if b.table[i] < 0 || b.table[i] >= b.succs.n { broken(b, nil, "switch table points nowhere") }
+    }
+  case B_RET:
+    succs = 0
+    if F.ret.kind != TY_VOID { low = type_words(F.ret) }
+    high = low
+  case B_TRAP:
+    succs = 0
+    high = b.ctl.len
+  }
+  if succs >= 0 && b.succs.n != succs { broken(b, nil, "wrong number of successors") }
+  if b.ctl.len < low || b.ctl.len > high { broken(b, nil, "wrong number of control operands") }
+}
+
+fn verify_graph(f *Func) {
+  verify_mark++
+  if f.blocks.n == 0 || f.blocks.at[0] != f.entry { broken(nil, nil, "the entry isn't the first block") }
+  if f.entry.preds.n != 0 { broken(f.entry, nil, "the entry has predecessors") }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if b.seen == verify_mark { broken(b, nil, "block is listed twice") }
+    b.seen = verify_mark
+    b.v_idom = nil
+  }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    verify_exit(b)
+    for j := 0; j < b.succs.n; j++ {
+      s := b.succs.at[j]
+      if s.seen != verify_mark { broken(b, nil, "successor isn't in the function") }
+      if count_block(&b.succs, s) != count_block(&s.preds, b) {
+        broken(b, nil, "successor doesn't agree about the edge")
+      }
+    }
+    for j := 0; j < b.preds.n; j++ {
+      p := b.preds.at[j]
+      if p.seen != verify_mark { broken(b, nil, "predecessor isn't in the function") }
+      if count_block(&p.succs, b) == 0 { broken(b, nil, "predecessor doesn't lead here") }
+    }
+  }
+}
+
+fn verify_visit(b *Block, post *Blocks) {
+  b.seen = verify_mark
+  for i := 0; i < b.succs.n; i++ {
+    if b.succs.at[i].seen != verify_mark { verify_visit(b.succs.at[i], post) }
+  }
+  b.v_order = post.n
+  push_block(post, b)
+}
+
+fn verify_number(b *Block) {
+  verify_clock++
+  b.v_in = verify_clock
+  for c := b.v_child; c != nil; c = c.v_sibling { verify_number(c) }
+  b.v_out = verify_clock
+}
+
+fn really_dominates(a *Block, b *Block) bool { return a.v_in <= b.v_in && b.v_in <= a.v_out }
+
+fn verify_dominance(f *Func) {
+  verify_mark++
+  var post Blocks
+  verify_visit(f.entry, &post)
+  if post.n != f.blocks.n { broken(nil, nil, "an unreachable block is still listed") }
+  f.entry.v_idom = f.entry
+  changed := true
+  for changed {
+    changed = false
+    for i := post.n - 2; i >= 0; i-- {
+      b := post.at[i]
+      d := nil as *Block
+      for j := 0; j < b.preds.n; j++ {
+        p := b.preds.at[j]
+        if p.v_idom == nil { continue }
+        if d == nil { d = p }
+        // Postorder numbers grow towards the entry.
+        for p != d {
+          for p.v_order < d.v_order { p = p.v_idom }
+          for d.v_order < p.v_order { d = d.v_idom }
+        }
+      }
+      if b.v_idom != d {
+        b.v_idom = d
+        changed = true
+      }
+    }
+  }
+  for i := 0; i < post.n; i++ { post.at[i].v_child = nil }
+  for i := 0; i < post.n - 1; i++ {
+    b := post.at[i]
+    b.v_sibling = b.v_idom.v_child
+    b.v_idom.v_child = b
+  }
+  verify_clock = 0
+  verify_number(f.entry)
+  for i := 0; i < post.n - 1; i++ {
+    b := post.at[i]
+    if b.idom != b.v_idom { broken(b, nil, "the dominator tree is out of date") }
+    if !dominates(b.v_idom, b) || dominates(b, b.v_idom) { broken(b, nil, "the dominator numbering is out of date") }
+  }
+}

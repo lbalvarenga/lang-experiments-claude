@@ -1,0 +1,91 @@
+// What operations are and compute, independent of where they appear.
+
+fn is_const(v *Value) bool { return v.op == O_CONST }
+fn is_const_of(v *Value, x int) bool { return v.op == O_CONST && v.imm == x }
+fn is_pure(v *Value) bool { return v.op >= O_ADD && v.op <= O_VSUM }
+
+fn commutes(op int) bool {
+  switch op {
+  case O_ADD, O_MUL, O_AND, O_OR, O_XOR, O_MULHU, O_MULHS, O_FADD, O_FMUL: return true
+  }
+  return false
+}
+
+// Writes memory, or otherwise has to stay where it is.
+fn has_effect(v *Value) bool {
+  return v.op == O_STORE || v.op == O_CALL || v.op == O_SYSCALL
+}
+
+fn address_arg(v *Value) int {
+  if v.op == O_STORE { return 1 }
+  return 0
+}
+
+fn type_bits(type int) int {
+  if type == MW { return 32 }
+  return 64
+}
+
+fn swap_cond(c int) int {
+  switch c {
+  case C_LT: return C_GT
+  case C_GT: return C_LT
+  case C_LE: return C_GE
+  case C_GE: return C_LE
+  case C_LO: return C_HI
+  case C_HI: return C_LO
+  case C_LS: return C_HS
+  case C_HS: return C_LS
+  }
+  return c
+}
+
+fn eval_cond(c int, a int, b int) bool {
+  ua := a as u64
+  ub := b as u64
+  switch c {
+  case C_EQ: return a == b
+  case C_NE: return a != b
+  case C_LT: return a < b
+  case C_LE: return a <= b
+  case C_GT: return a > b
+  case C_GE: return a >= b
+  case C_LO: return ua < ub
+  case C_LS: return ua <= ub
+  case C_HI: return ua > ub
+  }
+  return ua >= ub
+}
+
+// Evaluates an integer operation with the language's semantics.
+fn fold(op int, type int, a int, b int) int {
+  bits := 64
+  ua := a as u64
+  ub := b as u64
+  if type == MW {
+    bits = 32
+    ua = ua & 0xffffffff
+    ub = ub & 0xffffffff
+  }
+  r := 0
+  s := b & (bits - 1)
+  switch op {
+  case O_ADD: r = a + b
+  case O_SUB: r = a - b
+  case O_MUL: r = a * b
+  case O_SDIV: if b != 0 { r = a / b }
+  case O_UDIV: if b != 0 { r = (ua / ub) as int }
+  case O_SREM: if b != 0 { r = a % b } else { r = a }
+  case O_UREM: if b != 0 { r = (ua % ub) as int } else { r = a }
+  case O_AND: r = a & b
+  case O_OR: r = a | b
+  case O_XOR: r = a ^ b
+  case O_SHL: r = a << s
+  case O_SHR: r = (ua >> s) as int
+  case O_SAR: r = a >> s
+  case O_ROR: r = (ua >> s) as int | a << ((bits - s) & (bits - 1))
+  case O_MULHU: r = mulhi(ua, ub) as int
+  }
+  if type == MW { return r as i32 as int }
+  return r
+}

@@ -1,0 +1,56 @@
+// What names stand for, and the types that are always there.
+
+enum { S_CONST, S_TYPE, S_GLOBAL, S_LOCAL, S_FUNC }
+
+struct Sym {
+  kind int
+  name *Name
+  node *Node
+  type *Type
+  v *Value
+  func *Func
+  busy bool
+  escapes bool
+  shadowed *Sym
+  next *Sym
+}
+
+fn declare(kind int, name *Name, node *Node) *Sym {
+  if name.sym != nil { fatal(node.tok, "already declared", name.s) }
+  s := new(&ga, Sym)
+  s.kind = kind
+  s.name = name
+  s.node = node
+  name.sym = s
+  return s
+}
+
+fn named_type(name str, kind int, size int, signed bool) *Type {
+  t := new_type(kind, size)
+  t.signed = signed
+  t.name = intern(name)
+  declare(S_TYPE, t.name, nil).type = t
+  return t
+}
+
+fn init_types() {
+  ty_void = new_type(TY_VOID, 0)
+  ty_cint = new_type(TY_CINT, 8)
+  ty_cint.signed = true
+  ty_cfloat = new_type(TY_CFLOAT, 8)
+  ty_nil = new_type(TY_NIL, 8)
+  ty_bool = named_type("bool", TY_BOOL, 1, false)
+  ty_f64 = named_type("f64", TY_F64, 8, true)
+  named_type("i8", TY_INT, 1, true)
+  named_type("i16", TY_INT, 2, true)
+  named_type("i32", TY_INT, 4, true)
+  ty_int = named_type("i64", TY_INT, 8, true)
+  ty_u8 = named_type("u8", TY_INT, 1, false)
+  named_type("u16", TY_INT, 2, false)
+  named_type("u32", TY_INT, 4, false)
+  ty_uint = named_type("u64", TY_INT, 8, false)
+  declare(S_TYPE, intern("int"), nil).type = ty_int
+  declare(S_TYPE, intern("uint"), nil).type = ty_uint
+  ty_str = slice_of(ty_u8)
+  declare(S_TYPE, intern("str"), nil).type = ty_str
+}

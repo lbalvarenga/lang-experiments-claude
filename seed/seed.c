@@ -1,4 +1,4 @@
-// Stage-0 compiler: just enough LGE to build src/*.lge. One pass over the
+// Stage-0 compiler: just enough LGE to build src/. One pass over the
 // tokens, no AST, no optimization, no floats. Values live in x0 (slices in
 // x0:x1) and temporaries on the machine stack.
 #include <stdarg.h>

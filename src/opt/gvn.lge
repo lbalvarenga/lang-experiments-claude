@@ -1,0 +1,121 @@
+// Global value numbering with algebraic simplification. Blocks are visited in
+// reverse postorder, so operands are canonical before their users.
+
+var gvn_table [8192]*Value
+var gvn_late bool   // expand divisions by constants
+var at *Value       // where new helper values go
+
+fn same_value(a *Value, b *Value) bool {
+  if a.op != b.op || a.type != b.type || a.imm != b.imm || a.cond != b.cond { return false }
+  if a.args.len != b.args.len || a.wide != b.wide || a.sh != b.sh || a.amt != b.amt || a.lane != b.lane { return false }
+  for i := 0; i < a.args.len; i++ {
+    x := a.args[i]
+    y := b.args[i]
+    if x == y { continue }
+    if x.op != y.op || x.op != O_CONST && x.op != O_FCONST || x.imm != y.imm || x.type != y.type {
+      return false
+    }
+  }
+  return true
+}
+
+fn hash_value(v *Value) int {
+  h := v.op * 31 + v.type + v.imm * 7 + v.cond
+  for i := 0; i < v.args.len; i++ {
+    a := v.args[i]
+    if a.op == O_CONST || a.op == O_FCONST { h = h * 33 + a.imm } else { h = h * 33 + a.id + 12345 }
+  }
+  h ^= h >> 15
+  return (h ^ h >> 29) & 8191
+}
+
+// Returns an equivalent value that's already available, or v itself.
+fn number(v *Value) *Value {
+  slot := &gvn_table[hash_value(v)]
+  for x := *slot; x != nil; x = x.link {
+    if x.block != nil && same_value(x, v) && dominates(x.block, v.block) { return x }
+  }
+  v.link = *slot
+  *slot = v
+  return v
+}
+
+fn visit_new(v *Value) *Value {
+  saved := at
+  insert_before(at, v)
+  r := visit_pure(v)
+  at = saved
+  if r != v { unlink(v) }
+  return r
+}
+
+fn make1(op int, type int, a *Value) *Value { return visit_new(value1(op, type, a)) }
+fn make2(op int, type int, a *Value, b *Value) *Value { return visit_new(value2(op, type, a, b)) }
+
+fn make_imm(op int, type int, a *Value, c int) *Value {
+  return visit_new(value2(op, type, a, const_value(type, c)))
+}
+
+fn visit_pure(v *Value) *Value {
+  at = v
+  if v.type == MQ || v.op == O_VSUM { return number(v) }
+  r := resolve(simplify(v))
+  if r != v { return r }
+  return number(v)
+}
+
+fn fold_address(v *Value) {
+  i := address_arg(v)
+  a := v.args[i]
+  if a.op == O_ADD && is_const(a.args[1]) {
+    v.imm += a.args[1].imm
+    v.args[i] = a.args[0]
+  }
+}
+
+fn simplify_phi(v *Value) *Value {
+  same := nil as *Value
+  for i := 0; i < v.args.len; i++ {
+    a := v.args[i]
+    if a == v || a == same { continue }
+    if same != nil && (a.op != O_CONST && a.op != O_FCONST || a.op != same.op || a.imm != same.imm) { return v }
+    if same == nil { same = a }
+  }
+  if same == nil { return v }
+  return same
+}
+
+fn gvn(f *Func) {
+  F = f
+  for i := 0; i < len(gvn_table); i++ { gvn_table[i] = nil }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; {
+      next := v.next
+      for j := 0; j < v.args.len; j++ { v.args[j] = resolve(v.args[j]) }
+      r := v
+      if v.op == O_PHI {
+        r = simplify_phi(v)
+      } else if is_pure(v) {
+        r = visit_pure(v)
+      } else if v.op == O_LOAD || v.op == O_STORE {
+        fold_address(v)
+      }
+      if r != v {
+        replace(v, r)
+        unlink(v)
+      }
+      v = next
+    }
+    for j := 0; j < b.ctl.len; j++ { b.ctl[j] = resolve(b.ctl[j]) }
+  }
+}
+
+fn simplify_func(f *Func) {
+  gvn(f)
+  verify(f, "gvn")
+  remove_dead(f)
+  verify(f, "remove_dead")
+  cleanup_cfg(f)
+  verify(f, "cleanup_cfg")
+}

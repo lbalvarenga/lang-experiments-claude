@@ -1,0 +1,57 @@
+// Consistency checks on the IR, run after every pass with -verify. They only
+// touch fields of their own, so turning them on can't change the output.
+
+enum { STAGE_GENERIC, STAGE_SELECTED, STAGE_ALLOCATED }
+
+var verify_mark int
+var verify_clock int
+var verify_pass str
+var verify_stage int
+
+fn broken(b *Block, v *Value, what str) {
+  flush(&stdout)
+  dump_func(F, "as the pass left it")
+  flush(&stdout)
+  put_str(&stderr, "internal error: ")
+  put_str(&stderr, verify_pass)
+  put_str(&stderr, " broke ")
+  put_str(&stderr, F.name.s)
+  put_str(&stderr, ": ")
+  put_str(&stderr, what)
+  if b != nil {
+    put_str(&stderr, ", in b")
+    put_int(&stderr, b.id)
+  }
+  if v != nil {
+    put_str(&stderr, ", at v")
+    put_int(&stderr, v.id)
+    put_byte(&stderr, ' ')
+    put_str(&stderr, op_name(v.op))
+  }
+  put_byte(&stderr, '\n')
+  exit(70)
+}
+
+fn verify_func(f *Func, pass str, stage int) {
+  if !opt_verify { return }
+  saved := F
+  F = f
+  verify_pass = pass
+  verify_stage = stage
+  verify_graph(f)
+  verify_dominance(f)
+  verify_lists(f)
+  verify_order(f)
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    for v := b.first; v != nil; v = v.next { verify_types(v) }
+    if b.kind == B_RET { verify_return(b) }
+    if b.kind == B_BRANCH && stage == STAGE_GENERIC && resolve(b.ctl[0]).type != MW {
+      broken(b, nil, "condition isn't a bool")
+    }
+  }
+  if stage == STAGE_ALLOCATED { verify_allocation(f) }
+  F = saved
+}
+
+fn verify(f *Func, pass str) { verify_func(f, pass, STAGE_GENERIC) }

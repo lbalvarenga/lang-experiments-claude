@@ -1,0 +1,67 @@
+// Dominator tree and dominance frontiers.
+
+var dom_clock int
+
+fn compute_dominators(f *Func) {
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    b.idom = nil
+    b.dom_first = nil
+    b.dom_next = nil
+  }
+  f.entry.idom = f.entry
+  changed := true
+  for changed {
+    changed = false
+    for i := 1; i < f.blocks.n; i++ {
+      b := f.blocks.at[i]
+      d := nil as *Block
+      for j := 0; j < b.preds.n; j++ {
+        p := b.preds.at[j]
+        if p.idom == nil { continue }
+        if d == nil {
+          d = p
+          continue
+        }
+        for p != d {
+          for p.order > d.order { p = p.idom }
+          for d.order > p.order { d = d.idom }
+        }
+      }
+      if b.idom != d {
+        b.idom = d
+        changed = true
+      }
+    }
+  }
+  f.entry.idom = nil
+  for i := f.blocks.n - 1; i > 0; i-- {
+    b := f.blocks.at[i]
+    b.dom_next = b.idom.dom_first
+    b.idom.dom_first = b
+  }
+  dom_clock = 0
+  number_dominators(f.entry)
+}
+
+fn number_dominators(b *Block) {
+  dom_clock++
+  b.dom_in = dom_clock
+  for c := b.dom_first; c != nil; c = c.dom_next { number_dominators(c) }
+  b.dom_out = dom_clock
+}
+
+fn dominates(a *Block, b *Block) bool { return a.dom_in <= b.dom_in && b.dom_in <= a.dom_out }
+
+fn compute_frontiers(f *Func) {
+  for i := 0; i < f.blocks.n; i++ { f.blocks.at[i].frontier.n = 0 }
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if b.preds.n < 2 { continue }
+    for j := 0; j < b.preds.n; j++ {
+      for r := b.preds.at[j]; r != b.idom; r = r.idom {
+        if r.frontier.n == 0 || r.frontier.at[r.frontier.n - 1] != b { push_block(&r.frontier, b) }
+      }
+    }
+  }
+}

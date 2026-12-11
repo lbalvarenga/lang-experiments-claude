@@ -1,0 +1,56 @@
+// Two tests in a row with a common destination become one branch.
+
+fn only_compares(b *Block) bool {
+  n := 0
+  for v := b.first; v != nil; v = v.next {
+    if !is_pure(v) || v.op == O_FCMP || v.type == MD || is_slow(v.op) { return false }
+    if v.op != O_ICMP { n++ }
+  }
+  return n <= 1
+}
+
+fn as_condition(b *Block, c *Value, invert bool) *Value {
+  if !invert { return c }
+  return append(b, value2(O_XOR, MW, c, const_value(MW, 1)))
+}
+
+// Two tests in a row with a common destination become one branch on their
+// conjunction or disjunction.
+fn join_branch(b *Block) bool {
+  if b.kind != B_BRANCH || resolve(b.ctl[0]).op != O_ICMP { return false }
+  for i := 0; i < 2; i++ {
+    y := b.succs.at[i]
+    shared := b.succs.at[1 - i]
+    if y == shared || y == b || y.kind != B_BRANCH || y.preds.n != 1 || resolve(y.ctl[0]).op != O_ICMP { continue }
+    k := 0
+    if y.succs.at[0] != shared { k = 1 }
+    other := y.succs.at[1 - k]
+    if y.succs.at[k] != shared || other == shared || !only_compares(y) { continue }
+    p := pred_index(shared, b)
+    q := pred_index(shared, y)
+    if !phi_arg_same(shared, p, q) { continue }
+    c1 := resolve(b.ctl[0])
+    c2 := resolve(y.ctl[0])
+    speculate(y, b)
+    // Goes to the shared block when the first test says so or the second does.
+    c := value2(O_OR, MW, as_condition(b, c1, i == 0), as_condition(b, c2, k == 1))
+    append(b, c)
+    b.ctl[0] = c
+    remove_pred(shared, q)
+    b.succs.at[0] = shared
+    b.succs.at[1] = other
+    other.preds.at[pred_index(other, y)] = b
+    drop_block(y)
+    return true
+  }
+  return false
+}
+
+fn join_branches(f *Func) {
+  F = f
+  any := false
+  for i := 0; i < f.blocks.n; i++ {
+    if join_branch(f.blocks.at[i]) { any = true }
+  }
+  if any { compute_order(f) }
+}

@@ -1,0 +1,129 @@
+// Division and multiplication by constants, after Granlund and Montgomery.
+
+// Computes ceil(2^p / d) modulo 2^64 and the excess d * ceil(2^p / d) - 2^p.
+fn magic(p int, d int, excess *int) int {
+  q := 0
+  r := 0
+  for i := p; i >= 0; i-- {
+    r = r * 2
+    if i == p { r = 1 }
+    q = q << 1
+    if r as u64 >= d as u64 {
+      r -= d
+      q |= 1
+    }
+  }
+  *excess = 0
+  if r != 0 {
+    *excess = d - r
+    q++
+  }
+  return q
+}
+
+fn wide_mul_shift(x *Value, m int, shift int, signed bool) *Value {
+  op := O_ZEXT32
+  if signed { op = O_SEXT }
+  w := value1(op, MX, x)
+  if signed { w.imm = 32 }
+  p := make2(O_MUL, MX, visit_new(w), const_value(MX, m))
+  op = O_SHR
+  if signed { op = O_SAR }
+  return make1(O_TRUNC, MW, make_imm(op, MX, p, shift))
+}
+
+fn divide_unsigned(x *Value, d int) *Value {
+  type := x.type
+  if type == MW { d &= 0xffffffff }
+  if is_pow2(d) { return make_imm(O_SHR, type, x, log2(d)) }
+  if d < 0 { return nil }
+  s := 63 - clz(d as u64)
+  excess := 0
+  if type == MW {
+    m := magic(32 + s, d, &excess)
+    if excess <= 1 << s { return wide_mul_shift(x, m, 32 + s, false) }
+    m = magic(64, d, &excess)
+    w := make1(O_ZEXT32, MX, x)
+    return make1(O_TRUNC, MW, make2(O_MULHU, MX, w, const_value(MX, m)))
+  }
+  if d > 1 << 62 { return nil }
+  m := magic(64 + s, d, &excess)
+  // A spare bit in x makes up for a multiplier that's one bit short.
+  if excess <= 1 << s || max_bits(x, 4) < 64 {
+    return make_imm(O_SHR, MX, make2(O_MULHU, MX, x, const_value(MX, m)), s)
+  }
+  m = magic(65 + s, d, &excess)
+  t := make2(O_MULHU, MX, x, const_value(MX, m))
+  h := make_imm(O_SHR, MX, make2(O_SUB, MX, x, t), 1)
+  return make_imm(O_SHR, MX, make2(O_ADD, MX, h, t), s)
+}
+
+fn divide_signed(x *Value, d int) *Value {
+  type := x.type
+  bits := type_bits(type)
+  if d == -1 { return make1(O_NEG, type, x) }
+  if d < 0 {
+    if -d < 0 || type == MW && d == -(1 << 31) { return nil }
+    q := divide_signed(x, -d)
+    if q == nil { return nil }
+    return make1(O_NEG, type, q)
+  }
+  if d == 1 { return x }
+  if max_bits(x, 4) < bits {
+    q := divide_unsigned(x, d)
+    if q != nil { return q }
+  }
+  if is_pow2(d) {
+    k := log2(d)
+    sign := x
+    if k > 1 { sign = make_imm(O_SAR, type, x, bits - 1) }
+    bias := make_imm(O_SHR, type, sign, bits - k)
+    return make_imm(O_SAR, type, make2(O_ADD, type, x, bias), k)
+  }
+  s := 63 - clz((d - 1) as u64)
+  excess := 0
+  sign := make_imm(O_SHR, type, x, bits - 1)
+  if type == MW {
+    m := magic(32 + s, d, &excess)
+    return make2(O_ADD, MW, wide_mul_shift(x, m, 32 + s, true), sign)
+  }
+  if d > 1 << 61 { return nil }
+  if s > 0 {
+    m := magic(63 + s, d, &excess)
+    if m > 0 && excess < 1 << s {
+      h := make2(O_MULHS, MX, x, const_value(MX, m))
+      return make2(O_ADD, MX, make_imm(O_SAR, MX, h, s - 1), sign)
+    }
+  }
+  m := magic(64 + s, d, &excess)
+  h := make2(O_ADD, MX, make2(O_MULHS, MX, x, const_value(MX, m)), x)
+  return make2(O_ADD, MX, make_imm(O_SAR, MX, h, s), sign)
+}
+
+fn expand_division(v *Value) *Value {
+  x := v.args[0]
+  d := v.args[1].imm
+  type := v.type
+  signed := v.op == O_SDIV || v.op == O_SREM
+  q := nil as *Value
+  if signed { q = divide_signed(x, d) } else { q = divide_unsigned(x, d) }
+  if q == nil { return v }
+  if v.op == O_SDIV || v.op == O_UDIV { return q }
+  return make2(O_SUB, type, x, make_imm(O_MUL, type, q, d))
+}
+
+// x * (2^k + 1) << s and x * (2^k - 1) << s as a shift and an add.
+fn expand_mul(v *Value, x *Value, c int) *Value {
+  if c <= 0 { return v }
+  s := ctz(c as u64)
+  odd := c >> s
+  r := v
+  if is_pow2(odd - 1) {
+    r = make2(O_ADD, v.type, make_imm(O_SHL, v.type, x, log2(odd - 1)), x)
+  } else if is_pow2(odd + 1) {
+    r = make2(O_SUB, v.type, make_imm(O_SHL, v.type, x, log2(odd + 1)), x)
+  } else {
+    return v
+  }
+  return make_imm(O_SHL, v.type, r, s)
+}

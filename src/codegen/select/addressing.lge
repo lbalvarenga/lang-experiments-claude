@@ -1,0 +1,107 @@
+// Addressing modes for loads and stores.
+
+fn index_matches(a *Value, size int) bool {
+  return a.op == O_SHL && a.args.len == 2 && is_const_of(a.args[1], log2(size)) && size > 1
+}
+
+// Sets the index register of a memory access from x, folding its scaling.
+fn set_index(v *Value, k int, base *Value, x *Value, size int) {
+  v.sh = SH_LSL
+  v.amt = 0
+  if index_matches(x, size) {
+    v.amt = log2(size)
+    x = x.args[0]
+  }
+  if x.op == O_SEXT && x.imm == 32 && x.args[0].type == MW {
+    v.sh = SH_SXTW
+    x = x.args[0]
+  }
+  if k == 0 { set_args(v, 2, base, x, nil, nil) } else { set_args(v, 3, v.args[0], base, x, nil) }
+}
+
+// x + c, when the block has already computed it.
+fn find_sum(v *Value, x *Value, c int) *Value {
+  n := 0
+  for w := v.prev; w != nil && n < 40; w = w.prev {
+    if w.op == O_ADD && w.type == MX && w.args.len == 2 && w.args[0] == x && is_const_of(w.args[1], c) { return w }
+    n++
+  }
+  return nil
+}
+
+// After i1 = i + 1, loads a[i1] as [a, i1] and not as [a + i, size], so that i
+// doesn't have to outlive i1.
+fn reuse_index(v *Value, k int, size int) bool {
+  base := v.args[k]
+  if v.imm == 0 || v.imm & (size - 1) != 0 || base.op != O_ADD || base.args.len != 2 { return false }
+  for i := 0; i < 2; i++ {
+    x := base.args[i]
+    index := x
+    if size > 1 {
+      if !index_matches(x, size) { continue }
+      index = x.args[0]
+    }
+    if index.op != O_PHI { continue }
+    sum := find_sum(v, index, v.imm / size)
+    if sum == nil { continue }
+    v.imm = 0
+    set_index(v, k, base.args[1 - i], sum, size)
+    v.amt = log2(size)
+    return true
+  }
+  return false
+}
+
+fn select_address(v *Value) {
+  k := address_arg(v)
+  size := mem_size(v.mem)
+  base := v.args[k]
+  if is_const(base) {
+    addr := base.imm + v.imm
+    low := addr & 4095
+    if low & (size - 1) != 0 { low = 0 }
+    v.imm = low
+    c := const_value(MX, addr - low)
+    c.uses = 0
+    set_arg(v, k, c)
+    return
+  }
+  if base.op == O_SLOT || reuse_index(v, k, size) { return }
+  if !fits_offset(v.imm, size) {
+    c := const_value(MX, v.imm)
+    v.imm = 0
+    set_index(v, k, c, base, size)
+    return
+  }
+  if v.imm != 0 || base.op != O_ADD || base.args.len != 2 || base.block.depth != v.block.depth { return }
+  x := base.args[0]
+  y := base.args[1]
+  if is_const(y) { return }
+  if index_matches(x, size) && !index_matches(y, size) {
+    t := x
+    x = y
+    y = t
+  }
+  if x.op == O_SLOT && y.op == O_SLOT { return }
+  set_index(v, k, x, y, size)
+}
+
+fn select_store(v *Value) {
+  x := v.args[0]
+  if x.op == O_FCONST && x.imm == 0 {
+    v.mem = M_64
+    set_arg(v, 0, const_value(MX, 0))
+  } else if mem_size(v.mem) < 8 {
+    mask := low_mask(mem_size(v.mem) * 8)
+    for {
+      x = v.args[0]
+      if x.op == O_TRUNC || x.op == O_AND && x.args.len == 2 && is_const(x.args[1]) && x.args[1].imm & mask == mask ||
+         x.op == O_SEXT && x.imm >= mem_size(v.mem) * 8 {
+        set_arg(v, 0, x.args[0])
+      } else {
+        break
+      }
+    }
+  }
+  select_address(v)
+}

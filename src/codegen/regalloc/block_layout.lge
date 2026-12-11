@@ -1,0 +1,144 @@
+// Final block order, and edits to the graph that only matter from here on.
+
+fn split_critical_edges(f *Func) {
+  any := false
+  for i := 0; i < f.blocks.n; i++ {
+    b := f.blocks.at[i]
+    if b.succs.n < 2 { continue }
+    for j := 0; j < b.succs.n; j++ {
+      s := b.succs.at[j]
+      if s.preds.n > 1 && s.first != nil && s.first.op == O_PHI {
+        m := split_edge(b, j)
+        m.depth = smaller(b.depth, s.depth)
+        any = true
+      }
+    }
+  }
+  if any { compute_order(f) }
+}
+
+// Gives each predecessor of a small returning block its own copy, so that a
+// path that needs no frame can return without touching one.
+fn duplicate_returns(f *Func) {
+  any := false
+  n := f.blocks.n
+  for i := 1; i < n; i++ {
+    b := f.blocks.at[i]
+    if b.kind != B_RET || b.preds.n < 2 || b.preds.n > 8 { continue }
+    simple := true
+    for v := b.first; v != nil; v = v.next {
+      if v.op != O_PHI { simple = false }
+    }
+    if !simple { continue }
+    for k := b.preds.n - 1; k > 0; k-- {
+      p := b.preds.at[k]
+      if p.kind != B_JUMP { continue }
+      c := new_block()
+      c.kind = B_RET
+      c.ctl = make(&ga, *Value, b.ctl.len)
+      for j := 0; j < b.ctl.len; j++ {
+        x := b.ctl[j]
+        if x.block == b && x.op == O_PHI { x = x.args[k] }
+        c.ctl[j] = x
+      }
+      p.succs.at[0] = c
+      push_block(&c.preds, p)
+      remove_pred(b, k)
+      any = true
+    }
+    if b.preds.n > 1 { continue }
+    for v := b.first; v != nil; {
+      next := v.next
+      replace(v, v.args[0])
+      unlink(v)
+      v = next
+    }
+    for j := 0; j < b.ctl.len; j++ { b.ctl[j] = resolve(b.ctl[j]) }
+  }
+  if any {
+    cleanup_cfg(f)
+    count_uses(f)
+  }
+}
+
+fn calls_in(b *Block) bool {
+  for v := b.first; v != nil; v = v.next {
+    if v.op == O_CALL { return true }
+  }
+  return false
+}
+
+// When the entry can return right away, values that the slow path keeps
+// across calls move to their long-term home only on that path.
+fn split_entry_values(f *Func) {
+  e := f.entry
+  if e.kind != B_BRANCH || calls_in(e) { return }
+  slow := -1
+  for i := 0; i < 2; i++ {
+    s := e.succs.at[i]
+    if s.kind == B_RET && !calls_in(s) { slow = 1 - i }
+  }
+  if slow < 0 { return }
+  s := e.succs.at[slow]
+  if s.preds.n != 1 || s.kind == B_RET && !calls_in(s) { return }
+  for v := e.first; v != nil; v = v.next {
+    if v.type == MV || v.op == O_SLOT || v.op == O_CONST || v.op == O_FCONST { continue }
+    m := nil as *Value
+    for i := 0; i < f.blocks.n; i++ {
+      b := f.blocks.at[i]
+      if !dominates(s, b) { continue }
+      for x := b.first; x != nil; x = x.next {
+        for j := 0; j < x.args.len; j++ {
+          if x.args[j] == v { m = moved(v, m, s, &x.args[j]) }
+        }
+      }
+      for j := 0; j < b.ctl.len; j++ {
+        if b.ctl[j] == v { m = moved(v, m, s, &b.ctl[j]) }
+      }
+    }
+    if m != nil { m.args[0] = v }
+  }
+}
+
+fn moved(v *Value, m *Value, s *Block, at **Value) *Value {
+  if m == nil {
+    m = new_value(O_MOVE, v.type, 1)
+    prepend(s, m)
+    v.uses++
+  }
+  *at = m
+  m.uses++
+  v.uses--
+  return m
+}
+
+fn unlikely(b *Block, than *Block) bool {
+  if b.kind == B_TRAP && than.kind != B_TRAP { return true }
+  return b.depth < than.depth
+}
+
+fn visit_layout(b *Block, post *Blocks) {
+  b.mark = order_mark
+  if b.succs.n == 2 && b.kind == B_BRANCH {
+    likely := 0
+    if unlikely(b.succs.at[0], b.succs.at[1]) { likely = 1 }
+    if b.succs.at[1 - likely].mark != order_mark { visit_layout(b.succs.at[1 - likely], post) }
+    if b.succs.at[likely].mark != order_mark { visit_layout(b.succs.at[likely], post) }
+  } else {
+    for i := b.succs.n - 1; i >= 0; i-- {
+      if b.succs.at[i].mark != order_mark { visit_layout(b.succs.at[i], post) }
+    }
+  }
+  push_block(post, b)
+}
+
+fn layout_blocks(f *Func) {
+  order_mark++
+  var post Blocks
+  visit_layout(f.entry, &post)
+  f.blocks.n = 0
+  for i := post.n - 1; i >= 0; i-- {
+    post.at[i].order = f.blocks.n
+    push_block(&f.blocks, post.at[i])
+  }
+}

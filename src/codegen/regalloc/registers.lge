@@ -1,0 +1,35 @@
+// Register sets and the calling convention.
+
+const INT_REGS = 0x3ff8ffff       // x0-x15, x19-x29
+const FP_REGS = 0x1fffffff        // v0-v28
+const INT_CALLEE_SAVED = 0x3ff80000
+const FP_CALLEE_SAVED = 0xff00
+// What -few-regs leaves, to make spilling and splitting happen all the time.
+const FEW_INT_REGS = 0x180007     // x0-x2, x19, x20
+const FEW_FP_REGS = 0x103         // v0, v1, v8
+const CALLER_SAVED = 0x4007ffff | 0xffff00ff << 32
+
+// Which register of its class a parameter arrives in.
+fn param_reg(f *Func, p *Value) int {
+  word := 0
+  ints := 0
+  floats := 0
+  for i := 0; i < f.params.len; i++ {
+    t := f.params[i]
+    if t.kind == TY_F64 {
+      if word == p.imm { return floats }
+      floats++
+      word++
+      continue
+    }
+    if p.imm - word < type_words(t) && p.imm >= word { return ints + p.imm - word }
+    ints += type_words(t)
+    word += type_words(t)
+  }
+  return 0
+}
+
+fn callee_clobbers(f *Func) int {
+  if f.state == 3 { return f.clobbers }
+  return CALLER_SAVED
+}

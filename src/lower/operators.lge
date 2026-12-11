@@ -1,0 +1,140 @@
+// Arithmetic, comparisons and unary operators.
+
+fn lower_unary(n *Node) {
+  rvalue(n.a)
+  t := n.a.type
+  n.type = t
+  v := n.a.v
+  mt := v.type
+  if n.op == T_NOT {
+    if t.kind != TY_BOOL { mismatch(n.tok, t, ty_bool) }
+    n.v = binary(O_XOR, MW, v, const_value(MW, 1))
+    return
+  }
+  if mt == MD && n.op == T_MINUS {
+    if v.op == O_FCONST { n.v = fconst_value(v.imm ^ (1 << 63)) } else { n.v = emit(value1(O_FNEG, MD, v)) }
+    return
+  }
+  if !is_int(t) { fatal(n.tok, "operand is not a number", "") }
+  if n.op == T_MINUS {
+    n.v = narrow(binary(O_SUB, mt, const_value(mt, 0), v), t)
+  } else {
+    n.v = narrow(binary(O_XOR, mt, v, const_value(mt, -1)), t)
+  }
+}
+
+// Gives two operands a common type, letting untyped constants adapt.
+fn unify(a *Node, b *Node, tok *Token) {
+  if is_untyped(a.type) && !is_untyped(b.type) {
+    coerce(a, b.type)
+  } else if is_untyped(b.type) && !is_untyped(a.type) {
+    coerce(b, a.type)
+  } else if a.type.kind == TY_CINT && b.type.kind == TY_CFLOAT {
+    coerce(a, ty_cfloat)
+  } else if b.type.kind == TY_CINT && a.type.kind == TY_CFLOAT {
+    coerce(b, ty_cfloat)
+  }
+  if !same_type(a.type, b.type) { mismatch(tok, b.type, a.type) }
+}
+
+fn compare_cond(op int, unsigned bool, float bool) int {
+  switch op {
+  case T_EQ: return C_EQ
+  case T_NE: return C_NE
+  }
+  if float {
+    switch op {
+    case T_LT: return C_MI
+    case T_LE: return C_LS
+    case T_GT: return C_GT
+    }
+    return C_GE
+  }
+  if unsigned {
+    switch op {
+    case T_LT: return C_LO
+    case T_LE: return C_LS
+    case T_GT: return C_HI
+    }
+    return C_HS
+  }
+  switch op {
+  case T_LT: return C_LT
+  case T_LE: return C_LE
+  case T_GT: return C_GT
+  }
+  return C_GE
+}
+
+fn arith_op(op int, t *Type, tok *Token) int {
+  if t.kind == TY_F64 || t.kind == TY_CFLOAT {
+    switch op {
+    case T_PLUS: return O_FADD
+    case T_MINUS: return O_FSUB
+    case T_STAR: return O_FMUL
+    case T_SLASH: return O_FDIV
+    }
+    fatal(tok, "operator does not apply to floats", tok.text)
+  }
+  if t.kind == TY_BOOL {
+    if op != T_AND && op != T_OR && op != T_XOR { fatal(tok, "operator does not apply to bools", tok.text) }
+  } else if !is_int(t) {
+    fatal(tok, "operands are not numbers", "")
+  }
+  switch op {
+  case T_PLUS: return O_ADD
+  case T_MINUS: return O_SUB
+  case T_STAR: return O_MUL
+  case T_SLASH: if t.signed { return O_SDIV } else { return O_UDIV }
+  case T_PERCENT: if t.signed { return O_SREM } else { return O_UREM }
+  case T_AND: return O_AND
+  case T_OR: return O_OR
+  case T_XOR: return O_XOR
+  case T_SHL: return O_SHL
+  }
+  if t.signed { return O_SAR }
+  return O_SHR
+}
+
+fn shift_count(b *Node, mt int) *Value {
+  if !is_int(b.type) { fatal(b.tok, "shift count is not an integer", "") }
+  if mt == MW { return truncate(b.v) }
+  return widen(b.v, false)
+}
+
+// Applies op to values that already share type t.
+fn arith(op int, t *Type, a *Node, b *Node, tok *Token) *Value {
+  o := arith_op(op, t, tok)
+  if o >= O_FADD {
+    if B == nil { fatal(tok, "float arithmetic is not allowed in constants", "") }
+    return emit(value2(o, MD, a.v, b.v))
+  }
+  if B == nil && !(is_const(a.v) && is_const(b.v)) { fatal(tok, "not a constant expression", "") }
+  y := b.v
+  if op == T_SHL || op == T_SHR { y = shift_count(b, a.v.type) }
+  return narrow(binary(o, a.v.type, a.v, y), t)
+}
+
+fn lower_binary(n *Node) {
+  a := n.a
+  b := n.b
+  rvalue(a)
+  rvalue(b)
+  if n.op == T_SHL || n.op == T_SHR {
+    if !is_int(a.type) { fatal(n.tok, "cannot shift this", "") }
+    if a.type.kind == TY_CINT && !is_const(b.v) { coerce(a, ty_int) }
+    n.type = a.type
+    n.v = arith(n.op, n.type, a, b, n.tok)
+    return
+  }
+  unify(a, b, n.tok)
+  if n.op >= T_EQ && n.op <= T_GE {
+    t := a.type
+    if t.kind == TY_SLICE { fatal(n.tok, "slices cannot be compared", "") }
+    n.type = ty_bool
+    n.v = compare(compare_cond(n.op, !t.signed, a.v.type == MD), a.v, b.v)
+    return
+  }
+  n.type = a.type
+  n.v = arith(n.op, n.type, a, b, n.tok)
+}
