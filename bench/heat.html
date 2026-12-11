@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LGE heat</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --fg: #1d1d1b; --dim: #7a7a74; --line: #e6e5e1;
+    --heat: #e4572e; --accent: #2a6fdb; --asm: #f3f2ef;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161615; --panel: #1e1e1c; --fg: #e8e6e1; --dim: #8c8a84; --line: #2e2d2a;
+            --heat: #ff7043; --accent: #6fa3ff; --asm: #252523; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+           padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  h1 { font-size: 15px; margin: 0 8px 0 0; }
+  select, button, label { font: inherit; color: inherit; }
+  select, button { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  #status { color: var(--dim); margin-left: auto; white-space: pre-wrap; }
+  #status.error { color: var(--heat); }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; padding: 16px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+  section > h2 { font-size: 13px; margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--line);
+                 display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .total { color: var(--dim); font-weight: normal; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 12px; border-bottom: 1px solid var(--line); }
+  .tabs button { font-size: 12px; padding: 2px 8px; }
+  .tabs button.on { border-color: var(--accent); color: var(--accent); }
+  .src { font: 12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; overflow-x: auto; }
+  .row { display: grid; grid-template-columns: 4.5em 3.5em 1fr; white-space: pre; cursor: default; }
+  .row.hot { cursor: pointer; }
+  .row.hot:hover { outline: 1px solid var(--accent); outline-offset: -1px; }
+  .pct { text-align: right; padding-right: 8px; color: var(--dim); }
+  .row.hot .pct { color: var(--fg); }
+  .num { text-align: right; padding-right: 10px; color: var(--dim); user-select: none; }
+  .gap { color: var(--dim); padding-left: 8em; }
+  .asm { background: var(--asm); padding: 4px 0 6px; border-block: 1px solid var(--line); }
+  .asm div { display: grid; grid-template-columns: 4.5em 7em 1fr; white-space: pre; padding-right: 12px; }
+  .asm .fn { color: var(--dim); }
+  .empty { padding: 24px 12px; color: var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1>LGE heat</h1>
+  <select id="target" aria-label="Program"></select>
+  <select id="metric" aria-label="Metric"></select>
+  <label><input type="checkbox" id="cold"> show cold lines</label>
+  <button id="refresh" title="Runs make, recompiles and profiles again">make &amp; re-profile</button>
+  <span id="status"></span>
+</header>
+<main id="panes"></main>
+<script>
+const $ = id => document.getElementById(id)
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag)
+  if (cls) e.className = cls
+  if (text !== undefined) e.textContent = text
+  return e
+}
+let data = null
+const chosen = {}  // side -> file shown
+
+function status(text, error) {
+  $("status").textContent = text
+  $("status").classList.toggle("error", !!error)
+}
+
+async function load(fresh) {
+  const t = $("target").value
+  status(fresh ? "make, compile and profile…" : "compiling and profiling…")
+  $("refresh").disabled = true
+  try {
+    const r = await fetch(`/profile?t=${encodeURIComponent(t)}${fresh ? "&fresh=1" : ""}`)
+    const body = await r.json()
+    if (body.error) throw new Error(body.error)
+    data = body
+    if (!$("metric").options.length) data.metrics.forEach((m, i) => $("metric").add(new Option(m, i)))
+    status(`${data.name} ${data.args.join(" ")}`)
+    render()
+  } catch (e) {
+    status(e.message, true)
+  } finally {
+    $("refresh").disabled = false
+  }
+}
+
+function fileCost(lines, m) {
+  return Object.values(lines).reduce((s, e) => s + e.cost[m], 0)
+}
+
+function fmt(x, total) {
+  if (!x || !total) return ""
+  const p = x * 100 / total
+  return p >= 10 ? p.toFixed(1) + "%" : p.toFixed(2) + "%"
+}
+
+function render() {
+  const m = +$("metric").value || 0
+  const panes = $("panes")
+  panes.replaceChildren()
+  for (const [side, s] of Object.entries(data.sides)) {
+    const total = s.total[m]
+    const sec = el("section")
+    const h = el("h2", "", side)
+    h.append(el("span", "total", `${s.total[m].toLocaleString()} ${data.metrics[m]}`))
+    sec.append(h)
+    const files = Object.keys(s.files).sort((a, b) => fileCost(s.files[b], m) - fileCost(s.files[a], m))
+    if (!files.includes(chosen[side])) chosen[side] = files[0]
+    const tabs = el("div", "tabs")
+    for (const f of files) {
+      const b = el("button", f === chosen[side] ? "on" : "", `${f.split("/").pop()} ${fmt(fileCost(s.files[f], m), total)}`)
+      b.title = f
+      b.onclick = () => { chosen[side] = f; render() }
+      tabs.append(b)
+    }
+    sec.append(tabs)
+    sec.append(source(s.files[chosen[side]] || {}, data.sources[chosen[side]] || [], m, total))
+    panes.append(sec)
+  }
+}
+
+function source(lines, text, m, total) {
+  const box = el("div", "src")
+  const peak = Math.max(1, ...Object.values(lines).map(e => e.cost[m]))
+  const showCold = $("cold").checked
+  const count = Math.max(text.length, ...Object.keys(lines).map(Number))
+  let skipped = false
+  for (let n = text.length ? 1 : 0; n <= count; n++) {
+    const e = lines[n]
+    const hot = e && e.cost[m] > 0
+    if (!hot && !showCold && !near(lines, n, m)) {
+      if (!skipped) box.append(el("div", "gap", "⋯"))
+      skipped = true
+      continue
+    }
+    skipped = false
+    const row = el("div", "row" + (e ? " hot" : ""))
+    if (hot) {
+      const share = Math.sqrt(e.cost[m] / peak) * 60
+      row.style.background = `color-mix(in srgb, var(--heat) ${share.toFixed(1)}%, transparent)`
+    }
+    row.append(el("span", "pct", hot ? fmt(e.cost[m], total) : ""), el("span", "num", n || "?"),
+               el("span", "", text[n - 1] ?? (n ? "" : "(no source)")))
+    if (e) row.onclick = () => toggle(row, e, m, total)
+    box.append(row)
+  }
+  if (!box.children.length) box.append(el("div", "empty", "No costs in this file."))
+  return box
+}
+
+// Context: lines within two of a hot one stay visible.
+function near(lines, n, m) {
+  for (let k = n - 2; k <= n + 2; k++) if (lines[k] && lines[k].cost[m] > 0) return true
+  return false
+}
+
+function toggle(row, e, m, total) {
+  if (row.nextSibling && row.nextSibling.classList.contains("asm")) return row.nextSibling.remove()
+  const box = el("div", "asm")
+  for (const [addr, fn, ins, cost] of e.asm) {
+    const d = el("div")
+    d.append(el("span", "pct", fmt(cost[m], total)), el("span", "fn", addr), el("span", "", `${ins}`))
+    d.title = fn
+    box.append(d)
+  }
+  row.after(box)
+}
+
+$("metric").onchange = $("cold").onchange = () => data && render()
+$("target").onchange = () => load(false)
+$("refresh").onclick = () => load(true)
+fetch("/targets").then(r => r.json()).then(ts => {
+  ts.forEach(t => $("target").add(new Option(t, t)))
+  const want = new URLSearchParams(location.search).get("t")
+  if (want && ts.includes(want)) $("target").value = want
+  load(false)
+})
+</script>
+</body>
+</html>

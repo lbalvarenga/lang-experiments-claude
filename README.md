@@ -29,8 +29,12 @@ Needs an AArch64 Linux machine with GCC, make and Python 3. The benchmarks also 
     build/lgec -o hello lib/std.lge hello.lge
 
 `lgec -check` adds bounds checks, `-no-fuse` keeps multiplications and additions separate,
-`-few-regs` stresses the register allocator, `-verify` checks the IR after every pass, and
-`-dump name` prints a function's IR.
+`-few-regs` stresses the register allocator, `-verify` checks the IR after every pass,
+`-stats` prints what each pass changed, `-lines file` writes which source line each
+instruction came from, and `-dump name` prints a function's IR.
+
+    python3 bench/heat.py richards          # hot source lines, LGE next to GCC
+    python3 bench/heat.py --serve           # the same as a local page, for every benchmark
 
 ## Layout
 

@@ -216,4 +216,5 @@ def main():
         Path(args.json).write_text(json.dumps(results, indent=1))
 
 
-main()
+if __name__ == "__main__":
+    main()

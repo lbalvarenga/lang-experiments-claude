@@ -46,4 +46,23 @@ and took 47% longer. This VM exposes no hardware counters, or cycles would be th
 measure.
 
 Every report ends with how often processes were preempted and how steady a calibration loop
-was. `bench/hot.py` shows where a program's instructions are spent.
+was.
+
+## Finding where the time goes
+
+Both compilers inline nearly every benchmark into `main`, so a profile by function says
+little. `bench/heat.py name` profiles both builds under Callgrind and charges instructions,
+mispredicted branches and D1 misses to source lines: through `lgec -lines` for LGE and DWARF
+for C, built with `-O2 -g`. The two versions are written in parallel, so their hot lines can
+be read side by side. It also takes any `.lge` files, `heat.py a.lge b.lge -- args`.
+
+Totals are exact, but on the C side Callgrind can charge loop instructions to a nearby call
+into libc. In `sieve` it mistakes the return from `memset`, reached through an IFUNC, for a
+call, and a million inner-loop iterations show up on the `memset` line. LGE programs don't
+call libc, so their side isn't affected.
+
+`heat.py --serve` shows the same on a page at `http://127.0.0.1:8765/`. Clicking a line
+lists its instructions, and the refresh button runs `make` before profiling again, so a change
+to `src/` can be checked without leaving the page.
+
+`bench/hot.py` lists the hottest machine instructions directly, without source.
